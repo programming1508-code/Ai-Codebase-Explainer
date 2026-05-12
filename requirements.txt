@@ -1,0 +1,10 @@
+langsmith
+langchain-community
+langchain-ollama
+langchain-core
+langchain-text-splitters
+langgraph
+faiss-cpu
+pydantic
+sentence-transformers
+python-dotenv

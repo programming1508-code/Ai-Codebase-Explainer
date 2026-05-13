@@ -1,0 +1,161 @@
+"""
+chat_store.py
+─────────────
+Persistent chat history using SQLite.
+
+Schema
+------
+conversations  (id, title, repo_path, created_at, updated_at)
+messages       (id, conversation_id, role, content, mode, created_at)
+
+All timestamps are ISO-8601 UTC strings.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
+
+DB_PATH = "chats.db"          # sits next to your app; override via env if needed
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")   # safe concurrent reads
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+# ── initialise ────────────────────────────────────────────────────────────────
+
+def init_db() -> None:
+    """Create tables if they don't exist. Safe to call on every startup."""
+    with _connect() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id          TEXT PRIMARY KEY,
+                title       TEXT NOT NULL,
+                repo_path   TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                updated_at  TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id                  TEXT PRIMARY KEY,
+                conversation_id     TEXT NOT NULL
+                    REFERENCES conversations(id) ON DELETE CASCADE,
+                role                TEXT NOT NULL,   -- 'user' | 'assistant'
+                content             TEXT NOT NULL,
+                mode                TEXT,            -- 'flow' | 'location' | 'general'
+                created_at          TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_conv
+                ON messages(conversation_id, created_at);
+        """)
+
+
+# ── conversations ─────────────────────────────────────────────────────────────
+
+def create_conversation(repo_path: str, title: str = "New chat") -> dict:
+    """Create a new conversation and return it as a dict."""
+    now  = _now()
+    cid  = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?)",
+            (cid, title, repo_path, now, now),
+        )
+    return {"id": cid, "title": title, "repo_path": repo_path,
+            "created_at": now, "updated_at": now}
+
+
+def list_conversations() -> list[dict]:
+    """Return all conversations newest-first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM conversations ORDER BY updated_at DESC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_conversation(conversation_id: str) -> Optional[dict]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def rename_conversation(conversation_id: str, title: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE conversations SET title=?, updated_at=? WHERE id=?",
+            (title, _now(), conversation_id),
+        )
+
+
+def delete_conversation(conversation_id: str) -> None:
+    """Delete conversation and all its messages (CASCADE handles messages)."""
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM conversations WHERE id=?", (conversation_id,)
+        )
+
+
+def _touch_conversation(conversation_id: str, conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "UPDATE conversations SET updated_at=? WHERE id=?",
+        (_now(), conversation_id),
+    )
+
+
+# ── messages ──────────────────────────────────────────────────────────────────
+
+def add_message(
+    conversation_id: str,
+    role: str,
+    content: str,
+    mode: Optional[str] = None,
+) -> dict:
+    """Append a message and bump the conversation's updated_at."""
+    now = _now()
+    mid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)",
+            (mid, conversation_id, role, content, mode, now),
+        )
+        _touch_conversation(conversation_id, conn)
+    return {"id": mid, "conversation_id": conversation_id, "role": role,
+            "content": content, "mode": mode, "created_at": now}
+
+
+def get_messages(conversation_id: str) -> list[dict]:
+    """Return all messages in a conversation, oldest first."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at ASC",
+            (conversation_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_history_for_llm(conversation_id: str) -> list[dict]:
+    """
+    Return messages formatted for the LLM context window:
+        [{"role": "user"|"assistant", "content": "..."}]
+    """
+    return [
+        {"role": m["role"], "content": m["content"]}
+        for m in get_messages(conversation_id)
+    ]

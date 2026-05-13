@@ -3,8 +3,13 @@ langchain-community
 langchain-ollama
 langchain-core
 langchain-text-splitters
+langchain_chroma
 langgraph
 faiss-cpu
 pydantic
 sentence-transformers
 python-dotenv
+fastapi 
+uvicorn 
+pydantic
+httpx

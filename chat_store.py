@@ -56,12 +56,25 @@ def init_db() -> None:
                 role                TEXT NOT NULL,   -- 'user' | 'assistant'
                 content             TEXT NOT NULL,
                 mode                TEXT,            -- 'flow' | 'location' | 'general'
+                is_done             INTEGER DEFAULT 1,
                 created_at          TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_conv
                 ON messages(conversation_id, created_at);
         """)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS repositories (
+                id TEXT PRIMARY KEY,
+                name TEXT,
+                path TEXT UNIQUE,
+                indexed_at TEXT
+            )
+            """
+        )
+        conn.commit()
 
 
 # ── conversations ─────────────────────────────────────────────────────────────
@@ -118,6 +131,36 @@ def _touch_conversation(conversation_id: str, conn: sqlite3.Connection) -> None:
         (_now(), conversation_id),
     )
 
+def add_repository(path: str, name: str) -> dict:
+    repo_id = str(uuid.uuid4())
+    now = _now()
+    
+    with _connect() as conn:
+        # 'REPLACE' ensures that if the 'path' (which is UNIQUE) exists,
+        # it updates the 'name' column with our new pretty name.
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO repositories (id, name, path, indexed_at) 
+            VALUES (
+                COALESCE((SELECT id FROM repositories WHERE path = ?), ?), 
+                ?, ?, ?
+            )
+            """,
+            (path, repo_id, name, path, now)
+        )
+        conn.commit()
+        
+        # Fetch the record (whether just inserted or already existed)
+        cursor = conn.execute("SELECT * FROM repositories WHERE path = ?", (path,))
+        row = cursor.fetchone()
+        
+    return dict(row) if row else None
+
+
+def get_repositories() -> list[dict]:
+    with _connect() as conn:
+        cursor = conn.execute("SELECT * FROM repositories ORDER BY indexed_at DESC")
+        return [dict(row) for row in cursor.fetchall()]
 
 # ── messages ──────────────────────────────────────────────────────────────────
 
@@ -126,18 +169,19 @@ def add_message(
     role: str,
     content: str,
     mode: Optional[str] = None,
+    is_done: bool = True,
 ) -> dict:
     """Append a message and bump the conversation's updated_at."""
     now = _now()
     mid = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
-            "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)",
-            (mid, conversation_id, role, content, mode, now),
+            "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (mid, conversation_id, role, content, mode, 1 if is_done else 0, now),
         )
         _touch_conversation(conversation_id, conn)
     return {"id": mid, "conversation_id": conversation_id, "role": role,
-            "content": content, "mode": mode, "created_at": now}
+            "content": content, "mode": mode, "is_done": is_done, "created_at": now}
 
 
 def get_messages(conversation_id: str) -> list[dict]:

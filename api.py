@@ -2,20 +2,6 @@
 api.py
 ──────
 FastAPI server for the codebase-chat app.
-
-Root cause of block-streaming:
-  The `ollama` Python library's stream=True is a synchronous blocking generator.
-  Even when wrapped in run_in_executor + asyncio.Queue, uvicorn batches all the
-  SSE chunks that arrive in the same event-loop "tick" into one TCP write.
-  Because the thread feeds tokens faster than the event loop can schedule flushes,
-  you still get blocks.
-
-Real fix:
-  Call Ollama's HTTP API directly with `httpx.AsyncClient` and
-  `response.aiter_lines()`. Each `async for line` is a genuine coroutine
-  suspension — the event loop runs between every single line, and uvicorn
-  flushes the socket buffer after each `yield` in the SSE generator.
-  No threads, no queues, no batching.
 """
 
 from __future__ import annotations
@@ -46,6 +32,10 @@ from backend import (
     filter_chunks,
     BASE_PROMPT,
     FORMAT_INSTRUCTIONS,
+    GENERAL_REPO_PROMPT,
+    EVIDENCE_EXTRACTION_PROMPT,
+    ANTI_HALLUCINATION_REVIEW_PROMPT,
+    list_repositories,
 )
 
 app = FastAPI(title="Codebase Chat API", version="2.0.0")
@@ -71,6 +61,7 @@ SSE_HEADERS = {
 
 class LoadRepoRequest(BaseModel):
     repo_path: str
+    custom_name: Optional[str] = None
 
 class NewConversationRequest(BaseModel):
     repo_path: str
@@ -86,23 +77,14 @@ class QueryRequest(BaseModel):
 # ─── Async Ollama token stream ────────────────────────────────────────────────
 
 async def ollama_stream_tokens(messages: list[dict]) -> AsyncIterator[str]:
-    """
-    Streams tokens from Ollama's /api/chat endpoint using httpx async HTTP.
-
-    Each `async for line` suspends the coroutine at the network boundary —
-    the event loop is genuinely free between tokens, so uvicorn flushes the
-    SSE response buffer after every single `yield` in the caller.
-
-    This is fundamentally different from the sync `ollama` library which
-    blocks the thread (and therefore the event loop) on every .next() call.
-    """
     payload = {
         "model"    : OLLAMA_MODEL,
         "messages" : messages,
         "stream"   : True,
         "options"  : {
-            "num_gpu" : 999,
-            "num_ctx" : 8192,
+            "num_ctx" : 8192,   
+            "num_predict": 2048,
+            "num_gpu" : -1,     
             "num_thread": 4,
             "temperature": 0,
         },
@@ -134,44 +116,111 @@ async def ollama_stream_tokens(messages: list[dict]) -> AsyncIterator[str]:
 
 def build_explain_messages(state: dict) -> list[dict]:
     from langchain_core.documents import Document
+    import ollama
 
-    docs    = filter_chunks(state["retrieved_chunks"], state["query"])
     mode    = state.get("mode", "general")
     history = state.get("chat_history", [])
 
+    # BYPASS: Normal conversation
+    if mode == "chat":
+        messages: list[dict] = [{
+            "role": "system", 
+            "content": "You are a helpful AI assistant helping a developer with their codebase. Answer casually and naturally. Do not mention code unless asked."
+        }]
+        for turn in history:
+            messages.append({"role": turn["role"], "content": turn["content"]})
+        messages.append({
+            "role": "user",
+            "content": state['query']
+        })
+        return messages, []
+
+    # NORMAL RAG LOGIC: For flow, location, and general
+    docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
+    max_chars = 2500 if mode == "general" else 4000
+
     context = "\n\n".join(
-        f"FILE: {d.metadata['file']}\nCODE:\n{d.page_content[:1200]}"
+        f"FILE: {d.metadata['file']}\nCODE:\n{d.page_content[:max_chars]}"
         for d in docs
     )
+    
+    if mode == "general":
+        extraction_prompt = EVIDENCE_EXTRACTION_PROMPT
+        evidence_response = ollama.chat(
+            model="qwen2.5-coder:7b",
+            messages=[
+                {"role": "system", "content": extraction_prompt},
+                {"role": "user", "content": f"REPOSITORY CONTEXT:\n{context}"}
+            ]
+        )
+        context = (
+            "VERIFIED REPOSITORY EVIDENCE:\n\n"
+            f"{evidence_response['message']['content']}"
+        )
+
     instruction = {
-        "flow"    : "\nExplain execution flow step-by-step.\n",
-        "location": "\nLocate definitions and file paths.\n",
-    }.get(mode, "\nProvide structured overview.\n")
+        "flow": """
+Explain the execution/runtime flow step-by-step.
+Focus on:
+
+control flow
+orchestration
+state propagation
+component interaction
+request lifecycle
+streaming behavior
+persistence behavior
+Use ONLY verified repository evidence.
+""",
+        "location": """
+Locate where the requested functionality is implemented.
+Include:
+
+exact file paths
+classes
+functions
+graph nodes
+handlers
+routes
+exported symbols
+Explain responsibilities briefly.
+""",
+        "general": GENERAL_REPO_PROMPT,
+    }.get(mode, GENERAL_REPO_PROMPT)
 
     system_prompt = BASE_PROMPT + "\n\n" + FORMAT_INSTRUCTIONS + "\n\n" + instruction
 
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
     for turn in history:
         messages.append({"role": turn["role"], "content": turn["content"]})
+    
     messages.append({
         "role": "user",
         "content": (
-            f"===== CODE =====\n{context}\n===== END =====\n\n"
+            f"===== CONTEXT =====\n{context}\n===== END =====\n\n"
+            f"BEFORE YOU ANSWER - HARD RULES:\n"
+            f"1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n"
+            f"2. NEVER start your response with \"The codebase appears to be...\"\n"
+            f"3. NEVER write: possibly, likely, appears, seems, suggests, probably.\n"
+            f"4. Start with a direct one-sentence statement of what this code does.\n"
+            f"5. State only what you can see in the context above.\n\n"
             f"Question:\n{state['query']}"
         ),
     })
     return messages, docs
-
 
 # ─── Standard endpoints ───────────────────────────────────────────────────────
 
 @app.post("/repo/load")
 def load_repo(body: LoadRepoRequest):
     try:
-        return load_repo_only(body.repo_path)
+        return load_repo_only(body.repo_path, custom_name=body.custom_name)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/repos")
+def list_repos():
+    return list_repositories()
 
 @app.get("/conversations")
 def list_convs():
@@ -290,19 +339,6 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
                 yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
 
             # ── 3. explain_code — true async token streaming ───────────────
-            #
-            # WHY THIS WORKS:
-            #   httpx.AsyncClient.stream() + response.aiter_lines() suspends
-            #   at the actual network read boundary. Each `async for line` is
-            #   a real await — the event loop runs freely between tokens and
-            #   uvicorn flushes the TCP buffer after each SSE yield below.
-            #
-            # WHY THE OLD WAY FAILED:
-            #   The sync ollama library blocks the OS thread on recv(). Even
-            #   with run_in_executor + asyncio.Queue, the thread pushes tokens
-            #   into the queue faster than the event loop schedules the next
-            #   flush cycle, so uvicorn batches multiple tokens into one write.
-            #
             yield f"data: {json.dumps({'type': 'node_start', 'node': 'explain_code'})}\n\n"
 
             state_for_explain = {**inputs, **current_state}
@@ -312,7 +348,6 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
 
             async for token in ollama_stream_tokens(messages):
                 full_answer += token
-                # Each iteration is a genuine network await — uvicorn flushes here
                 yield f"data: {json.dumps({'type': 'token', 'content': token})}\n\n"
                 await asyncio.sleep(0)
 

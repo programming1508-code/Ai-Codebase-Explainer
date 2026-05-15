@@ -1,5 +1,6 @@
 langsmith
 langchain-community
+langchain-huggingface
 langchain-ollama
 langchain-core
 langchain-text-splitters
@@ -7,6 +8,7 @@ langchain_chroma
 langgraph
 faiss-cpu
 pydantic
+transformers
 sentence-transformers
 python-dotenv
 fastapi 

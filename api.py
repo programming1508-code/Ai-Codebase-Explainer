@@ -33,8 +33,6 @@ from backend import (
     BASE_PROMPT,
     FORMAT_INSTRUCTIONS,
     GENERAL_REPO_PROMPT,
-    EVIDENCE_EXTRACTION_PROMPT,
-    ANTI_HALLUCINATION_REVIEW_PROMPT,
     list_repositories,
 )
 
@@ -116,7 +114,6 @@ async def ollama_stream_tokens(messages: list[dict]) -> AsyncIterator[str]:
 
 def build_explain_messages(state: dict) -> list[dict]:
     from langchain_core.documents import Document
-    import ollama
 
     mode    = state.get("mode", "general")
     history = state.get("chat_history", [])
@@ -137,26 +134,12 @@ def build_explain_messages(state: dict) -> list[dict]:
 
     # NORMAL RAG LOGIC: For flow, location, and general
     docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
-    max_chars = 2500 if mode == "general" else 4000
+    max_chars = 8000 if mode == "general" else 4000
 
     context = "\n\n".join(
         f"FILE: {d.metadata['file']}\nCODE:\n{d.page_content[:max_chars]}"
         for d in docs
     )
-    
-    if mode == "general":
-        extraction_prompt = EVIDENCE_EXTRACTION_PROMPT
-        evidence_response = ollama.chat(
-            model="qwen2.5-coder:7b",
-            messages=[
-                {"role": "system", "content": extraction_prompt},
-                {"role": "user", "content": f"REPOSITORY CONTEXT:\n{context}"}
-            ]
-        )
-        context = (
-            "VERIFIED REPOSITORY EVIDENCE:\n\n"
-            f"{evidence_response['message']['content']}"
-        )
 
     instruction = {
         "flow": """
@@ -197,7 +180,7 @@ Explain responsibilities briefly.
     messages.append({
         "role": "user",
         "content": (
-            f"===== CONTEXT =====\n{context}\n===== END =====\n\n"
+            f"===== REPOSITORY CONTEXT =====\n{context}\n===== END =====\n\n"
             f"BEFORE YOU ANSWER - HARD RULES:\n"
             f"1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n"
             f"2. NEVER start your response with \"The codebase appears to be...\"\n"

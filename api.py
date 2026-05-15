@@ -29,10 +29,7 @@ from backend import (
     get_conversation_messages,
     rename_chat,
     delete_chat,
-    filter_chunks,
-    BASE_PROMPT,
-    FORMAT_INSTRUCTIONS,
-    GENERAL_REPO_PROMPT,
+    prepare_explain_messages,  
     list_repositories,
 )
 
@@ -109,88 +106,6 @@ async def ollama_stream_tokens(messages: list[dict]) -> AsyncIterator[str]:
                     if data.get("done"):
                         return
 
-
-# ─── Build LLM messages for explain_code ─────────────────────────────────────
-
-def build_explain_messages(state: dict) -> list[dict]:
-    from langchain_core.documents import Document
-
-    mode    = state.get("mode", "general")
-    history = state.get("chat_history", [])
-
-    # BYPASS: Normal conversation
-    if mode == "chat":
-        messages: list[dict] = [{
-            "role": "system", 
-            "content": "You are a helpful AI assistant helping a developer with their codebase. Answer casually and naturally. Do not mention code unless asked."
-        }]
-        for turn in history:
-            messages.append({"role": turn["role"], "content": turn["content"]})
-        messages.append({
-            "role": "user",
-            "content": state['query']
-        })
-        return messages, []
-
-    # NORMAL RAG LOGIC: For flow, location, and general
-    docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
-    max_chars = 8000 if mode == "general" else 4000
-
-    context = "\n\n".join(
-        f"FILE: {d.metadata['file']}\nCODE:\n{d.page_content[:max_chars]}"
-        for d in docs
-    )
-
-    instruction = {
-        "flow": """
-Explain the execution/runtime flow step-by-step.
-Focus on:
-
-control flow
-orchestration
-state propagation
-component interaction
-request lifecycle
-streaming behavior
-persistence behavior
-Use ONLY verified repository evidence.
-""",
-        "location": """
-Locate where the requested functionality is implemented.
-Include:
-
-exact file paths
-classes
-functions
-graph nodes
-handlers
-routes
-exported symbols
-Explain responsibilities briefly.
-""",
-        "general": GENERAL_REPO_PROMPT,
-    }.get(mode, GENERAL_REPO_PROMPT)
-
-    system_prompt = BASE_PROMPT + "\n\n" + FORMAT_INSTRUCTIONS + "\n\n" + instruction
-
-    messages: list[dict] = [{"role": "system", "content": system_prompt}]
-    for turn in history:
-        messages.append({"role": turn["role"], "content": turn["content"]})
-    
-    messages.append({
-        "role": "user",
-        "content": (
-            f"===== REPOSITORY CONTEXT =====\n{context}\n===== END =====\n\n"
-            f"BEFORE YOU ANSWER - HARD RULES:\n"
-            f"1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n"
-            f"2. NEVER start your response with \"The codebase appears to be...\"\n"
-            f"3. NEVER write: possibly, likely, appears, seems, suggests, probably.\n"
-            f"4. Start with a direct one-sentence statement of what this code does.\n"
-            f"5. State only what you can see in the context above.\n\n"
-            f"Question:\n{state['query']}"
-        ),
-    })
-    return messages, docs
 
 # ─── Standard endpoints ───────────────────────────────────────────────────────
 
@@ -325,7 +240,12 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
             yield f"data: {json.dumps({'type': 'node_start', 'node': 'explain_code'})}\n\n"
 
             state_for_explain = {**inputs, **current_state}
-            messages, _ = build_explain_messages(state_for_explain)
+            
+            # Run the prompt preparation in a background thread so it doesn't block FastAPI
+            messages, _ = await loop.run_in_executor(
+                None, 
+                lambda: prepare_explain_messages(state_for_explain)
+            )
 
             full_answer = ""
 

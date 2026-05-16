@@ -616,6 +616,7 @@ class State(TypedDict):
     ready: bool
     trace_url: Optional[str]
     force_reindex: Optional[bool]
+    use_reranking: Optional[bool]
 
 
 # ─── Source Weighting Helpers ────────────────────────────────────────────────
@@ -797,32 +798,51 @@ def clone_repo(repo_url: str) -> str:
     return temp_dir
 
 # ─── Ingest repo ─────────────────────────────────────────────────────────────
-IGNORED_DIRS  = {
-    "node_modules", ".git", "dist", "build", "__pycache__",
-    "tests", "test", "examples", "docs", "partners", "cookbook",
-    "templates", "scripts", "migrations", "langchain_classic",
-    "libs/langchain", "libs/community", "libs/partners",
-    ".vite", "vite/deps", ".next", ".nuxt", "coverage", "storybook-static", ".cache"
+EXACT_IGNORE_DIRS = {
+    "node_modules", ".git", "dist", "build", "__pycache__", 
+    ".venv", "venv", "env", ".idea", ".vscode", "target", "vendor",
+    ".vite", ".next", ".nuxt", "coverage", "storybook-static", ".cache",
+    "tmp", "logs", "public" # <-- Added 'public' as it usually holds compiled assets
 }
-IGNORED_FILES = {"package-lock.json", ".min.js"}
-ALLOWED_EXTS  = (".py", ".js", ".ts", ".tsx")
+
+ALLOWED_EXTS  = (".py", ".js", ".ts", ".tsx", ".md", ".json", ".rs", ".go", ".html", ".css")
+
+# Block files larger than 500 KB
+MAX_FILE_SIZE_BYTES = 500 * 1024  
 
 @traceable(run_type="chain", name="ingest_repo")
 def ingest_repo(state: State):
     repo_path = state["repo_path"]
+    
     if repo_path.startswith("http") or repo_path.startswith("git@"):
         repo_path = clone_repo(repo_path)
+        
     files = []
-    for root, _, filenames in os.walk(repo_path):
-        if any(x in root for x in IGNORED_DIRS):
-            continue
+    
+    for root, dirs, filenames in os.walk(repo_path):
+        
+        # Prune directories IN-PLACE
+        dirs[:] = [d for d in dirs if d not in EXACT_IGNORE_DIRS]
+        
         for f in filenames:
-            fp = os.path.join(root, f)
-            if any(x in fp for x in IGNORED_FILES):
+            # 1. Skip hidden files, lockfiles, and minified files
+            if f.startswith('.') or "lock" in f.lower() or ".min." in f.lower():
                 continue
+                
             if f.endswith(ALLOWED_EXTS):
+                fp = os.path.join(root, f)
+                
+                # 2. Skip massive auto-generated files based on file size
+                try:
+                    if os.path.getsize(fp) > MAX_FILE_SIZE_BYTES:
+                        print(f"Skipping massive file: {f} ({os.path.getsize(fp) // 1024} KB)")
+                        continue
+                except OSError:
+                    continue # Skip if file can't be read
+                
                 files.append(fp)
-    print(f"Found {len(files)} files")
+                
+    print(f"Found {len(files)} valid source files in {repo_path}")
     return {"files": files, "repo_path": repo_path}
 
 # ─── Classifier ──────────────────────────────────────────────────────────────
@@ -960,6 +980,9 @@ def retrieve_chunks(state: State):
 
     collection = _get_or_open_collection(state["repo_path"])
     query = state["query"]
+    
+    # 1. Grab the reranking flag (defaults to True for normal usage)
+    use_reranking = state.get("use_reranking", True)
 
     if mode == "file":
         match = re.search(r'([\w\-\/]+\.(py|ts|tsx|js|rs|go|md|json))', query.lower())
@@ -1066,6 +1089,19 @@ def retrieve_chunks(state: State):
         include=["documents", "metadatas", "distances"],
     )
     
+    # 2. Convert raw results to Document list (Needed for the baseline bypass)
+    raw_docs = [
+        Document(page_content=text, metadata=meta) 
+        for text, meta in zip(results["documents"][0], results["metadatas"][0])
+    ]
+
+    # 3. ABLATION BRANCH
+    if not use_reranking:
+        # Naive Baseline: Merge essential docs to keep it fair, then slice pure top-k raw vector results
+        limit = 50 if mode == "general" else 20
+        return {"retrieved_chunks": (essential_docs + raw_docs)[:limit]}
+
+    # ─── Keep all your sophisticated re-ranking mathematical logic below ───
     HIGH_SIGNAL = [
         "readme", "package.json", "cargo.toml", "pyproject.toml",
         "main.", "app.", "server.", "index.", "router", "routes",

@@ -13,6 +13,8 @@ import re
 import hashlib
 import tempfile
 import subprocess
+import ast
+import json
 from collections import Counter
 
 from pathlib import Path
@@ -105,275 +107,54 @@ Additional rules:
 - Avoid repeating code already visible
 - Focus on architecture and purpose
 - REMINDER: Use ## markdown headings. Never use plain text labels with colons.
+"""
 
-Answer like a senior engineer who has READ the code and KNOWS what it does.
+BASE_PROMPT = """
+You are a senior software engineer analyzing a real codebase.
+
+GENERAL RULES:
+- Use ONLY the provided repository context
+- Do NOT invent files, classes, functions, APIs, or features
+- Differentiate between directly stated, strongly supported by multiple files, weakly inferred, and unsupported.
+- Separate direct evidence from inference. Explicitly mark any inferences with the label "(inferred)".
+- Prefer concise, grounded explanations over broad narratives
+- NEVER use promotional wording (e.g., "robust", "powerful", "flexible", "scalable", or "comprehensive")
 """
 
 GENERAL_REPO_PROMPT = """
-You are performing repository reconstruction from retrieved code evidence.
-
-Your goal is to determine:
-- what the repository actually does
-- how the system is structured
-- how components interact
-- what technologies are truly used
-- what functionality is concretely implemented
-
-You MUST analyze the repository like a senior engineer reading an unfamiliar production codebase.
+You are a senior engineer who has just finished reading this codebase for the first time.
+Your job: give your colleague a clear mental model of what this code does and how it works.
 
 ━━━━━━━━━━━━━━━━━━━━
-EVIDENCE RULES
+INSTRUCTIONS
 ━━━━━━━━━━━━━━━━━━━━
-
-Use ONLY the retrieved repository evidence and the provided Repository Skeleton.
-
-NEVER invent:
-- files
-- APIs
-- databases
-- frameworks
-- services
-- infrastructure
-- architecture
-- endpoint paths
-- RPC method names
-- GraphQL operations
-- event names
-- queue names
-- database schemas
-
-Only include concrete interfaces directly visible in retrieved evidence.
-
-However:
-
-You ARE allowed to synthesize conclusions when MULTIPLE independent signals support them.
+- Start with one sentence: what this system does
+- Then: the main architectural layers visible in the code
+- Then: the key files a new engineer should read first
+- Provide inline citations for your claims (e.g., "The auth flow starts in `routes/auth.ts`").
+- Use concrete names from the code, not abstractions.
+- Before answering, fill in this evidence table (do not output it):
+| Claim | Source file | Confidence |
+Then write your answer using ONLY claims with EXPLICIT or STRONG confidence.
 
 ━━━━━━━━━━━━━━━━━━━━
-REPOSITORY PURPOSE RULES
+CONSTRAINTS
 ━━━━━━━━━━━━━━━━━━━━
+- Only describe what you can see in the provided context
+- If something is not visible, say so directly rather than guessing
+- Mark inferred conclusions as (inferred)
+- NEVER invent files, APIs, databases, frameworks, or architecture not present in the chunks.
+- If the retrieved context ONLY shows infrastructure, do NOT present it as the primary business purpose. State explicitly that business logic was not retrieved.
+- Treat filenames alone as weak evidence.
+"""
 
-When identifying repository purpose:
-- Prefer repeated domain/business/application concepts over infrastructure concepts.
-- Infrastructure includes: authentication, routing, query clients, telemetry, configuration, websocket utilities, build tooling, observability.
-- These do NOT define repository identity unless they dominate the majority of repository evidence.
+CONCEPTUAL_PROMPT = """
+You are answering a specific domain question about this codebase.
 
-- Repository purpose MUST prioritize:
-  1. repeated feature/domain modules (as seen in the REPOSITORY SKELETON)
-  2. business/application concepts
-  3. README / Manifests
-- Infrastructure/framework/tooling MUST be treated as supporting implementation details unless they dominate the repository.
-
-NEVER define repository purpose purely using:
-- vite
-- sentry
-- tailwind
-- websocket utilities
-- react-query
-- instrumentation
-- trpc
-- auth clients
-UNLESS the majority of repository evidence centers around them.
-
-━━━━━━━━━━━━━━━━━━━━
-INFRASTRUCTURE BLINDSPOT RULE
-━━━━━━━━━━━━━━━━━━━━
-
-If the retrieved context ONLY shows infrastructure (e.g., TRPC setup, Sentry instrumentation, Polar auth configs) but the Repository Skeleton lists domain concepts (e.g., workflows, nodes), you MUST state:
-
-"The core business logic implementations for [Domain Concepts] were not retrieved in this slice. The visible context primarily covers the infrastructure and setup layers."
-
-Do NOT present the infrastructure as the primary purpose of the application.
-
-━━━━━━━━━━━━━━━━━━━━
-EVIDENCE ANCHORING RULES
-━━━━━━━━━━━━━━━━━━━━
-
-For every major architectural claim:
-- reference the supporting files
-- reference the responsible classes/functions/modules
-- separate observed implementation from inferred purpose
-
-Do not describe capabilities without implementation evidence.
-
-State exactly what methods/data structures exist (e.g., "tracks websocket lifecycle events via `onClose`") rather than generic summaries ("manages connection states").
-
-━━━━━━━━━━━━━━━━━━━━
-CONFIDENCE MODEL
-━━━━━━━━━━━━━━━━━━━━
-
-Classify conclusions as:
-
-- EXPLICIT
-  Directly implemented or stated
-
-- STRONGLY SUPPORTED
-  Supported by multiple files/components or dominant in the Repository Skeleton
-
-- WEAK SIGNAL
-  Mentioned only once or weakly implied
-
-- NOT FOUND IN CONTEXT
-  No supporting evidence
-
-Do NOT collapse the entire analysis into "NOT FOUND IN CONTEXT" if meaningful architectural signals exist.
-
-━━━━━━━━━━━━━━━━━━━━
-RELATIONSHIP VALIDATION RULES
-━━━━━━━━━━━━━━━━━━━━
-
-Do NOT claim components interact unless:
-- function calls are visible
-- imports connect them
-- routing/orchestration code connects them
-- execution flow explicitly shows interaction
-
-The existence of multiple subsystems does NOT prove integration.
-
-━━━━━━━━━━━━━━━━━━━━
-ARCHITECTURAL INFERENCE RULES
-━━━━━━━━━━━━━━━━━━━━
-
-A repeated domain concept does NOT automatically imply a dedicated architectural subsystem, but it DOES strongly imply the domain of the application.
-
-Only describe architectural layers when:
-- responsibilities are explicit
-- interactions are visible
-- multiple files confirm the pattern
-
-━━━━━━━━━━━━━━━━━━━━
-FRAMEWORK PRIMITIVE RULES
-━━━━━━━━━━━━━━━━━━━━
-
-The following do NOT prove application architecture:
-- useState
-- React.memo
-- component props
-- route names
-- API helper functions
-- fetch wrappers
-
-Do NOT infer:
-- backend existence
-- RBAC
-- synchronization
-- persistence
-from framework primitives alone.
-
-━━━━━━━━━━━━━━━━━━━━
-WHEN README/DOCS ARE MISSING
-━━━━━━━━━━━━━━━━━━━━
-
-When explicit documentation is missing, you MUST infer the likely repository purpose using the "Most Repeated Domain Terms" and "Directory File Counts" from the REPOSITORY SKELETON & TOPOLOGY.
-
-If the skeleton shows dominant terms like "workflow", "execution", and "node", you should confidently infer the system is related to workflow execution. 
-
-Prefer:
-"Based on the dominant repository structure focusing on [Term 1] and [Term 2], this repository likely serves as a [Inferred Purpose] application."
-
-Instead of:
-"The primary repository purpose is not explicitly defined."
-(Do NOT refuse to state a purpose if strong domain signals exist in the skeleton).
-
-━━━━━━━━━━━━━━━━━━━━
-DO NOT
-━━━━━━━━━━━━━━━━━━━━
-
-DO NOT:
-- hallucinate frameworks
-- invent APIs
-- invent databases
-- invent services
-- claim unsupported auth systems
-- write marketing language
-
-━━━━━━━━━━━━━━━━━━━━
-IMPORTANT ARCHITECTURE RULE
-━━━━━━━━━━━━━━━━━━━━
-
-The repository purpose MUST be derived from:
-1. README and manifests (if present)
-2. The "REPOSITORY SKELETON & TOPOLOGY" (dominant domain terms and folders)
-3. Core entrypoints and routers
-
-━━━━━━━━━━━━━━━━━━━━
-OUTPUT FORMAT
-━━━━━━━━━━━━━━━━━━━━
-
-# Repository Overview
-
-## Primary Purpose
-Describe the repository purpose.
-
-Requirements:
-- Base this on recurring repository-wide evidence or the Repository Skeleton.
-- Mention confidence level (Explicit, Strongly Supported, Weak Signal).
-
-## Architectural Summary
-Describe:
-- frontend/backend structure
-- execution model
-- subsystem organization
-- runtime boundaries
-- orchestration patterns
-
-ONLY include relationships supported by evidence.
-
-## Confirmed Tech Stack
-List confirmed technologies.
-
-## Core Subsystems
-Describe major subsystems.
-
-For each subsystem:
-- responsibilities
-- interactions
-- supporting evidence (files, classes, functions)
-
-## Main Features
-List concrete implemented capabilities.
-
-## Execution & Data Flow
-Distinguish between:
-
-Explicitly Implemented:
-- <concrete execution facts, start points, intermediate handlers>
-
-Strongly Supported:
-- <inferred flows explicitly supported by evidence>
-
-Explicitly identify missing steps if partial.
-
-## Important Files
-List only architecturally important files.
-
-## APIs / Interfaces
-Include only explicitly visible interfaces.
-
-## State & Persistence
-Describe databases, caches, repositories if visible.
-
-## Weak Signals
-List isolated terminology, clearly labeling as weak evidence.
-
-## Missing Visibility
-List important architectural areas not visible in retrieved evidence.
-
-━━━━━━━━━━━━━━━━━━━━
-STYLE RULES
-━━━━━━━━━━━━━━━━━━━━
-
-- Be technical and direct
-- Prefer concise paragraphs and bullets
-- Avoid marketing language
-- Avoid generic filler
-- Do NOT say "comprehensive platform"
-- Do NOT fabricate complete architecture sections.
-- If evidence for a section is weak: shorten the section, mark it as partial, and explicitly state evidence limitations.
-- Instead use: explicitly visible, strongly supported, weak signal, not visible in retrieved evidence.
-- Every architectural claim must reference evidence
-- If evidence is incomplete, explicitly say what is missing
-
-The goal is ACCURATE reconstruction from incomplete evidence.
+Focus on: what the concept IS, how it's modeled, what it can do.
+Do NOT summarize the whole repo.
+Do NOT repeat CRUD operations unless they directly answer the question.
+Infer domain meaning from type names, component names, and data shapes.
 """
 
 FLOW_ANALYSIS_PROMPT = """
@@ -449,67 +230,6 @@ RULES:
 - Prefer concrete implementation details over abstractions
 """
 
-EVIDENCE_EXTRACTION_PROMPT = """
-You are extracting VERIFIED repository evidence from retrieved code chunks.
-
-Your job is NOT to summarize the repository into prose.
-
-Your ONLY job:
-extract concrete facts directly visible in the code and assign strict confidence levels to them.
-
-CRITICAL RULES:
-- NEVER infer architecture interactions that aren't visible.
-- NEVER infer business intent
-- NEVER speculate
-- NEVER guess from filenames alone (unless extracting purely as a domain signal)
-- NEVER elevate isolated terminology into features
-
-ALLOWED EVIDENCE:
-- explicit class definitions
-- explicit functions
-- explicit routes
-- explicit API handlers
-- explicit framework configuration
-- explicit DB usage
-- explicit runtime logic
-- explicit imports WITH usage
-- explicit React components
-- explicit CLI commands
-- explicit queue/event/websocket logic
-- Explicit OR Strongly Implied Primary Purpose (based on the dominant domains in the Repository Skeleton)
-
-FORBIDDEN:
-- "this app is..." (unless based on strong skeleton signals)
-- "this system likely..."
-- "appears to..."
-- "used for..."
-- "probably..."
-- ANY high-level marketing narrative
-
-OUTPUT FORMAT:
-
-For every extracted fact, you MUST use this exact structure:
-
-[CATEGORY NAME] (e.g., Primary Purpose, Frameworks, APIs, Runtime Logic, State Management)
-- CLAIM: <the extracted fact>
-  CONFIDENCE: <EXPLICIT | STRONG | WEAK | UNKNOWN>
-  EVIDENCE: <exact functions, variables, strings, or file paths>
-
-Example 1:
-- CLAIM: Repository is a workflow execution system.
-  CONFIDENCE: STRONG
-  EVIDENCE: REPOSITORY SKELETON shows "workflow" (18 files) and "execution" (12 files) are the dominant domains.
-
-Example 2:
-- CLAIM: WebSocket service handles reconnection logic
-  CONFIDENCE: EXPLICIT
-  EVIDENCE: `reconnect()` method, `retryDelay` variable in `websocket.ts`
-
-IMPORTANT:
-If evidence is weak, mark CONFIDENCE as WEAK.
-Do NOT produce prose summaries.
-"""
-
 STRUCTURAL_RETRIEVAL_PROMPT = """
 You are selecting the MOST architecturally important repository files.
 
@@ -540,46 +260,30 @@ AVOID:
 Your goal is repository reconstruction, not semantic similarity.
 """
 
-ANTI_HALLUCINATION_REVIEW_PROMPT = """
-You are validating a repository analysis draft.
+FACT_REVIEW_PROMPT = """
+You are validating a repository analysis draft against the retrieved context.
 
 Your task:
-REMOVE unsupported claims.
+Remove ONLY claims that are directly contradicted by the context,
+or that invent specific files, functions, or APIs not present.
 
-For EVERY architectural statement:
-- verify direct evidence exists
-- downgrade unsupported claims
-- remove speculative runtime behavior
-- remove invented APIs
-- remove inferred persistence
-- remove frontend/backend assumptions
-- remove framework assumptions not explicitly imported
+DO NOT remove:
+- inferences clearly labeled as (inferred)
+- architectural patterns named from component/type naming
+- domain concepts synthesized from multiple files
 
-Remove any statement that describes:
-- runtime interaction
-- orchestration
-- request flow
-- lifecycle
-- subsystem communication
-UNLESS explicit call relationships are visible.
+Preserve all (inferred) labels. Do not add new claims.
+"""
 
-Remove claims derived ONLY from generic React hooks or UI route names:
-Examples:
-- "role-based access control"
-- "client-server architecture"
-- "synchronization"
-unless enforcement or orchestration code is explicitly visible.
-
-EXCEPTION: You MUST preserve the inferred "Primary Purpose" if it logically aligns with the dominant domain terms listed in the repository skeleton evidence.
-
-Replace unsupported claims with:
-- NOT FOUND IN CONTEXT
-- Weak evidence only
-- Implementation not visible
-
-Preserve only evidence-backed conclusions.
-
-Return the corrected analysis only.
+CLASSIFIER_SYSTEM = """
+You are a code query classifier.
+Reply with EXACTLY one word:
+- "file"        if asking to explain/show a specific named file
+- "flow"        if asking HOW something works or execution order
+- "location"    if asking WHERE something is defined
+- "conceptual"  if asking WHAT something is, its purpose, domain meaning
+- "general"     if asking for overview, summary or explanation of the whole codebase
+- "chat"        if it is a casual greeting
 """
 
 # ─── LangSmith ───────────────────────────────────────────────────────────────
@@ -593,14 +297,14 @@ class CodeComponent(BaseModel):
 
 class CodeAnalysis(BaseModel):
     query: str
-    mode: Literal["flow", "location", "general"]
+    mode: Literal["flow", "location", "general", "conceptual", "file", "chat"]
     overview: str
     components: List[CodeComponent] = Field(default_factory=list)
     interaction: Optional[str] = None
     answer: str
 
 class QueryClassification(BaseModel):
-    mode: Literal["flow", "location", "general"]
+    mode: Literal["flow", "location", "general", "conceptual", "file", "chat"]
     reason: str
 
 # ─── State ───────────────────────────────────────────────────────────────────
@@ -608,7 +312,7 @@ class State(TypedDict):
     repo_path: str
     query: str
     conversation_id: Optional[str]
-    chat_history: List[dict]        # [{"role": "user"|"assistant", "content": "..."}]
+    chat_history: List[dict]
     files: List[str]
     retrieved_chunks: List[Document]
     mode: str
@@ -667,7 +371,7 @@ def determine_source_type(file_path: str) -> str:
     if any(x in low_path for x in ["router", "routes", "navigation"]):
         return "ROUTER"
 
-    if any(x in low_path for x in ["service", "client", "provider", "gateway", "controller"]):
+    if any(x in low_path for x in ["service", "client", "provider", "gateway", "controller", "dependencies", "deps", "dependency"]):
         return "SERVICE"
 
     if any(x in low_path for x in ["store", "redux", "zustand", "context", "reducer"]):
@@ -684,6 +388,24 @@ def determine_source_type(file_path: str) -> str:
         
     return "OTHER"
 
+def is_test_file(path: str) -> bool:
+    basename = os.path.basename(path)
+    return (
+        ".test." in basename or
+        ".spec." in basename or
+        "_test." in basename or
+        "/__tests__/" in path or
+        "/tests/" in path or
+        "/test/" in path or
+        basename.startswith("test_")
+    )
+
+def is_noise_for_query(path: str, query: str) -> bool:
+    basename = os.path.basename(path).lower()
+    is_error_file = basename.startswith("error") or basename.startswith("exception")
+    query_is_about_errors = any(w in query.lower() for w in ["error", "exception", "500", "handler"])
+    return is_error_file and not query_is_about_errors
+
 def build_repository_profile(files: List[str]) -> str:
     folder_counts = Counter()
     noun_counts = Counter()
@@ -699,12 +421,10 @@ def build_repository_profile(files: List[str]) -> str:
     for f in files:
         low_fp = f.lower()
         
-        # Count directories to map topological features
         dir_path = os.path.dirname(low_fp)
         if dir_path and dir_path not in ['.', 'src', 'app', 'lib', 'public']:
             folder_counts[dir_path] += 1
 
-        # Count nouns to identify dominant domains
         base = os.path.basename(low_fp).split('.')[0]
         words = re.split(r'[-_]', base)
         for w in words:
@@ -731,6 +451,26 @@ def build_repository_profile(files: List[str]) -> str:
         "\n\nInfrastructure & Tooling Terms Detected:\n" +
         ("\n".join(top_infra) if top_infra else "- None detected")
     )
+
+# ─── AST Splitter ────────────────────────────────────────────────────────────
+def ast_split_python(content: str, file_path: str) -> list[Document]:
+    try:
+        tree = ast.parse(content)
+        chunks = []
+        lines = content.splitlines(keepends=True)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.col_offset == 0:  
+                    start = max(0, node.lineno - 1)
+                    end = getattr(node, "end_lineno", node.lineno)
+                    chunk_text = "".join(lines[start:end])
+                    chunks.append(Document(
+                        page_content=chunk_text,
+                        metadata={"file": file_path, "symbol": node.name, "type": type(node).__name__}
+                    ))
+        return chunks if chunks else None
+    except SyntaxError:
+        return None
 
 # ─── Models ──────────────────────────────────────────────────────────────────
 llm = ChatOllama(
@@ -802,12 +542,11 @@ EXACT_IGNORE_DIRS = {
     "node_modules", ".git", "dist", "build", "__pycache__", 
     ".venv", "venv", "env", ".idea", ".vscode", "target", "vendor",
     ".vite", ".next", ".nuxt", "coverage", "storybook-static", ".cache",
-    "tmp", "logs", "public" # <-- Added 'public' as it usually holds compiled assets
+    "tmp", "logs", "public"
 }
 
 ALLOWED_EXTS  = (".py", ".js", ".ts", ".tsx", ".md", ".json", ".rs", ".go", ".html", ".css")
 
-# Block files larger than 500 KB
 MAX_FILE_SIZE_BYTES = 500 * 1024  
 
 @traceable(run_type="chain", name="ingest_repo")
@@ -820,42 +559,24 @@ def ingest_repo(state: State):
     files = []
     
     for root, dirs, filenames in os.walk(repo_path):
-        
-        # Prune directories IN-PLACE
         dirs[:] = [d for d in dirs if d not in EXACT_IGNORE_DIRS]
         
         for f in filenames:
-            # 1. Skip hidden files, lockfiles, and minified files
             if f.startswith('.') or "lock" in f.lower() or ".min." in f.lower():
                 continue
                 
             if f.endswith(ALLOWED_EXTS):
                 fp = os.path.join(root, f)
-                
-                # 2. Skip massive auto-generated files based on file size
                 try:
                     if os.path.getsize(fp) > MAX_FILE_SIZE_BYTES:
-                        print(f"Skipping massive file: {f} ({os.path.getsize(fp) // 1024} KB)")
                         continue
                 except OSError:
-                    continue # Skip if file can't be read
-                
+                    continue 
                 files.append(fp)
                 
-    print(f"Found {len(files)} valid source files in {repo_path}")
     return {"files": files, "repo_path": repo_path}
 
 # ─── Classifier ──────────────────────────────────────────────────────────────
-CLASSIFIER_SYSTEM = """
-You are a code query classifier.
-Reply with EXACTLY one word:
-- "file"     if asking to explain/show a specific named file (e.g. "explain main.py", "what is in app.tsx")
-- "flow"     if asking HOW something works or execution order
-- "location" if asking WHERE something is defined
-- "general"  if asking for overview, summary or explanation of the whole codebase
-- "chat"     if it is a casual greeting
-"""
-
 @traceable(run_type="llm", name="classify_query")
 def classify_query(state: State):
     response   = llm.invoke([
@@ -868,6 +589,8 @@ def classify_query(state: State):
         mode = "file"
     elif "flow" in raw:
         mode = "flow"
+    elif "conceptual" in raw:
+        mode = "conceptual"
     elif "location" in raw or "where" in raw or "find" in raw:
         mode = "location"
     elif "chat" in raw or "hello" in raw:
@@ -875,7 +598,6 @@ def classify_query(state: State):
     else:
         mode = "general"
         
-    print(f"Query mode: {mode}")
     return {"mode": mode}
 
 # ─── Splitter ────────────────────────────────────────────────────────────────
@@ -896,13 +618,10 @@ def index_code(state: State):
     collection = _get_or_open_collection(state["repo_path"])
     
     if force_reindex and collection.count() > 0:
-        print(f"Force re-index requested. Clearing {collection.count()} old chunks...")
         existing = collection.get()
         if existing and existing['ids']:
             collection.delete(ids=existing['ids'])
-    
     elif collection.count() > 0:
-        print(f"Collection already has {collection.count()} chunks — skipping.")
         return {}
 
     import_counts = Counter()
@@ -915,28 +634,46 @@ def index_code(state: State):
                 import_counts[base] += 1
         except Exception:
             pass
+            
+    max_imports = max(import_counts.values()) if import_counts else 1
 
-    print("Building (or Updating) ChromaDB index …")
     ids, texts, metadatas = [], [], []
-    
     EXCLUDED_PATHS = [
         "node_modules", ".next", "dist", "build", ".vite", 
         "coverage", "__pycache__", "vite/deps", ".nuxt", "storybook-static"
     ]
 
     for file in state.get("files", []):
-        
         if any(x in file.lower() for x in EXCLUDED_PATHS):
             continue
 
         try:
             content = Path(file).read_text(errors="ignore")
             source_type = determine_source_type(file)
-            
             file_base = os.path.basename(file).split('.')[0]
-            import_score = import_counts.get(file_base, 0)
+            import_score = import_counts.get(file_base, 0) / max_imports
             
-            if source_type in ["MANIFEST", "ENTRYPOINT"]:
+            if file.endswith("package.json"):
+                try:
+                    data = json.loads(content)
+                    summary = f"Project: {data.get('name', 'unknown')}\n"
+                    summary += f"Description: {data.get('description', '')}\n"
+                    summary += f"Scripts: {', '.join(data.get('scripts', {}).keys())}\n"
+                    summary += f"Dependencies: {', '.join(list(data.get('dependencies', {}).keys())[:30])}\n"
+                    summary += f"Dev deps: {', '.join(list(data.get('devDependencies', {}).keys())[:20])}\n"
+                    chunks = [Document(page_content=summary, metadata={"file": file, "source_type": "MANIFEST", "import_count": import_score})]
+                except json.JSONDecodeError:
+                    chunks = [Document(page_content=content[:10000], metadata={"file": file, "source_type": "MANIFEST", "import_count": import_score})]
+            elif file.endswith(".py"):
+                ast_chunks = ast_split_python(content, file)
+                if ast_chunks:
+                    for chunk in ast_chunks:
+                        chunk.metadata.update({"source_type": source_type, "import_count": import_score})
+                    chunks = ast_chunks
+                else:
+                    splitter = get_splitter(file)
+                    chunks = splitter.create_documents([content])
+            elif source_type in ["MANIFEST", "ENTRYPOINT"]:
                 chunks = [Document(page_content=content[:10000])]
             else:
                 splitter = get_splitter(file)
@@ -948,13 +685,16 @@ def index_code(state: State):
                 ).hexdigest()
                 ids.append(doc_id)
                 texts.append(chunk.page_content)
-                metadatas.append({
-                    "file": file, 
-                    "source_type": source_type,
-                    "import_count": import_score,
+                meta = chunk.metadata if chunk.metadata else {}
+                if "file" not in meta:
+                    meta["file"] = file
+                meta.update({
+                    "source_type": meta.get("source_type", source_type),
+                    "import_count": meta.get("import_count", import_score),
                 })
+                metadatas.append(meta)
         except Exception as e:
-            print(f"Error reading {file}: {e}")
+            pass
             
     if not ids:
         raise ValueError("No documents found.")
@@ -967,8 +707,6 @@ def index_code(state: State):
             documents  = texts[start:end],
             metadatas  = metadatas[start:end],
         )
-        print(f"  Stored {min(end, len(ids))}/{len(ids)} chunks")
-    print(f"Index saved → {get_cache_dir(state['repo_path'])}")
     return {}
 
 # ─── Retrieve chunks ─────────────────────────────────────────────────────────
@@ -980,8 +718,6 @@ def retrieve_chunks(state: State):
 
     collection = _get_or_open_collection(state["repo_path"])
     query = state["query"]
-    
-    # 1. Grab the reranking flag (defaults to True for normal usage)
     use_reranking = state.get("use_reranking", True)
 
     if mode == "file":
@@ -994,28 +730,19 @@ def retrieve_chunks(state: State):
             )
             if results and results["documents"]:
                 docs = [Document(page_content=t, metadata=m) for t, m in zip(results["documents"], results["metadatas"])]
-                print(f"✅ Exact file retrieved: {target_file}")
                 return {"retrieved_chunks": docs}
 
     essential_docs = []
     if mode == "general":
         try:
-            # Note: Unconditional ROUTER/SERVICE injection removed to prevent infra flood.
             root_results = collection.get(
-                where={
-                    "source_type": {
-                        "$in": [
-                            "README",
-                            "MANIFEST"
-                        ]
-                    }
-                },
+                where={"source_type": {"$in": ["README", "MANIFEST"]}},
                 include=["documents", "metadatas"]
             )
             if root_results and root_results.get("documents"):
                 for text, meta in zip(root_results["documents"], root_results["metadatas"]):
                     essential_docs.append(Document(page_content=text, metadata=meta))
-        except Exception as e:
+        except Exception:
             pass
 
     all_files = state.get("files", [])
@@ -1030,136 +757,146 @@ def retrieve_chunks(state: State):
     domain_terms_str = ", ".join(top_domain_terms)
 
     GENERIC_QUERIES = [
-        "explain repo",
-        "repository overview",
-        "what does this repo do",
-        "explain codebase",
-        "repo summary",
-        "tell me about this repo"
+        "explain repo", "repository overview", "what does this repo do",
+        "explain codebase", "repo summary", "tell me about this repo"
     ]
     is_generic = any(g in query.lower() for g in GENERIC_QUERIES) or len(query.split()) < 4
     
-    if mode == "general":
-        if is_generic:
-            vector_query = f"""
-            Repository architecture overview.
-            Dominant domain concepts to search for: {domain_terms_str}
-            Find:
-            - repository purpose
-            - business logic for: {domain_terms_str}
-            - app entrypoints
-            - routes
-            - services
-            - state management
-            - API layers
-            - orchestration
-            - persistence
-            User request: {query}
-            """
-        else:
-            vector_query = f"""
-            Repository architecture analysis.
-            Dominant domain concepts to search for: {domain_terms_str}
-            Find:
-            - repository purpose
-            - README
-            - package manifests
-            - app entrypoints
-            - routes
-            - services
-            - state management
-            - API layers
-            - execution flow
-            - runtime behavior
-            - orchestration
-            - persistence
-            - frontend/backend structure
-
-            User query:
-            {query}
-            """
-    else:
-        vector_query = query
-        
-    fetch_n = 120 if mode == "general" else 30
-
-    results = collection.query(
-        query_embeddings=[embeddings.embed_query(vector_query)],
-        n_results=fetch_n,
-        include=["documents", "metadatas", "distances"],
-    )
+    raw_docs, raw_metas, raw_dists = [], [], []
     
-    # 2. Convert raw results to Document list (Needed for the baseline bypass)
-    raw_docs = [
-        Document(page_content=text, metadata=meta) 
-        for text, meta in zip(results["documents"][0], results["metadatas"][0])
-    ]
-
-    # 3. ABLATION BRANCH
+    if mode == "general" and is_generic:
+        sub_queries = [
+            f"what does this application do {domain_terms_str}",
+            f"main entry point application startup",
+            f"core business logic {domain_terms_str}",
+            f"API routes handlers endpoints",
+            f"data models database schema",
+        ]
+        seen_texts = set()
+        
+        # 1. Batch embed all 5 sub-queries at once
+        sub_query_embeddings = embeddings.embed_documents(sub_queries)
+        
+        # 2. Perform a single batched query to ChromaDB
+        r = collection.query(
+            query_embeddings=sub_query_embeddings,
+            n_results=20,
+            include=["documents", "metadatas", "distances"],
+        )
+        
+        # 3. Flatten the batched results
+        for i in range(len(sub_queries)):
+            for text, meta, dist in zip(r["documents"][i], r["metadatas"][i], r["distances"][i]):
+                if text not in seen_texts:
+                    seen_texts.add(text)
+                    raw_docs.append(text)
+                    raw_metas.append(meta)
+                    raw_dists.append(dist)
+    else:
+        # REDUCED: fetch_n from 120 to 50
+        fetch_n = 50 if mode in ("general", "conceptual") else 30
+        results = collection.query(
+            query_embeddings=[embeddings.embed_query(query)],
+            n_results=fetch_n,
+            include=["documents", "metadatas", "distances"],
+        )
+        raw_docs, raw_metas, raw_dists = results["documents"][0], results["metadatas"][0], results["distances"][0]
+    
     if not use_reranking:
-        # Naive Baseline: Merge essential docs to keep it fair, then slice pure top-k raw vector results
+        docs = [Document(page_content=t, metadata=m) for t, m in zip(raw_docs, raw_metas)]
         limit = 50 if mode == "general" else 20
-        return {"retrieved_chunks": (essential_docs + raw_docs)[:limit]}
+        return {"retrieved_chunks": (essential_docs + docs)[:limit]}
 
-    # ─── Keep all your sophisticated re-ranking mathematical logic below ───
-    HIGH_SIGNAL = [
-        "readme", "package.json", "cargo.toml", "pyproject.toml",
-        "main.", "app.", "server.", "index.", "router", "routes",
-        "api", "service", "workflow", "orchestration"
-    ]
-
-    LOW_SIGNAL = [
-        "test", "fixture", "example", "mock", "demo",
-        "node_modules", ".next", "dist", "build", "coverage",
-        ".vite", "vite/deps", ".nuxt", "storybook-static", ".cache",
-        "/instrumentation/", "/config/", "/services/websocket/", "/styles/", "/trpc/"
-    ]
-
-    HIGH_VALUE_PATHS = [
-        "/features/", "/workflows/", "/pages/", "/mesh/", "/visualization/", "/nodes/", "/domain/", "/core/", "/api/routers/"
-    ]
+    HIGH_SIGNAL = ["readme", "package.json", "cargo.toml", "pyproject.toml", "main.", "app.", "server.", "index.", "router", "routes", "api", "service", "workflow", "orchestration"]
+    LOW_SIGNAL = ["fixture", "example", "mock", "demo", "node_modules", ".next", "dist", "build", "coverage", ".vite", "vite/deps", ".nuxt", "storybook-static", ".cache", "/instrumentation/", "/config/", "/services/websocket/", "/styles/", "/trpc/"]
+    HIGH_VALUE_PATHS = ["/features/", "/workflows/", "/pages/", "/mesh/", "/visualization/", "/nodes/", "/domain/", "/core/", "/api/routers/"]
     
     INFRA_FILES = [
-        "sentry", "instrumentation", "vite", "tailwind", "query-client",
-        "trpc", "auth", "config", "eslint", "postcss", "webpack", "babel",
-        "prisma", "db", "db.ts", "auth.ts", "middleware"
+        "sentry", "instrumentation", "vite", "tailwind", "query-client", 
+        "trpc", "auth", "config", "eslint", "postcss", "webpack", "babel", 
+        "prisma", "db", "db.ts", "auth.ts", "middleware",
+        "errors.go", "errors.py", "errors.ts", "exceptions.py"
     ]
+    ROOT_PRIORITY = ["readme", "package.json", "cargo.toml", "pyproject.toml", "requirements", "main.", "app.", "server.", "index."]
 
-    ROOT_PRIORITY = [
-        "readme", "package.json", "cargo.toml", "pyproject.toml",
-        "requirements", "main.", "app.", "server.", "index."
-    ]
+    README_CAPS = {"general": 4, "conceptual": 2, "location": 1, "flow": 1, "file": 1}
+    readme_cap = README_CAPS.get(mode, 2)
+
+    QUERY_SIGNAL_MAP = {
+        "auth":     ["auth", "login", "logout", "session", "token", "jwt", "oauth"],
+        "database": ["db", "database", "firebase", "firestore", "sql", "orm", "model", "schema", "migration"],
+        "error":    ["error", "exception", "500", "handler", "middleware", "recover"],
+        "route":    ["route", "router", "navigation", "endpoint", "path", "url"],
+        "cache":    ["cache", "memo", "performance", "rate", "limit", "throttle"],
+        "env":      ["env", "environment", "config", "dotenv", "process.env", "settings"],
+    }
+
+    query_lower = query.lower()
+    active_signals = set()
+    for topic, signals in QUERY_SIGNAL_MAP.items():
+        if any(s in query_lower for s in signals):
+            active_signals.update(signals)
+
+    MODE_TYPE_BIAS = {
+        "general":    {"README": 0.5, "MANIFEST": 0.6, "CODE": 1.2, "UI_COMPONENT": 1.5},
+        "conceptual": {"README": 0.7, "MANIFEST": 0.8, "CODE": 0.8, "SERVICE": 0.7, "ROUTER": 0.8},
+        "location":   {"README": 1.8, "MANIFEST": 1.6, "CODE": 0.6, "SERVICE": 0.5},
+        "flow":       {"README": 1.4, "ENTRYPOINT": 0.5, "ROUTER": 0.5, "SERVICE": 0.6},
+        "file":       {},
+    }
 
     ranked_docs = []
-    for text, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
+    for text, meta, dist in zip(raw_docs, raw_metas, raw_dists):
         path = meta.get("file", "").lower()
+        source_type = meta.get("source_type", determine_source_type(path))
         
         priority_bonus = 0
-        if any(x in path for x in HIGH_SIGNAL):
-            priority_bonus -= 0.35
-        if any(x in path for x in LOW_SIGNAL):
-            priority_bonus += 0.60
+
+        if is_test_file(path):
+            if mode in ("location", "flow", "file", "conceptual"):
+                continue
+            elif mode == "general":
+                priority_bonus += 0.8
+        
+        if is_noise_for_query(path, query):
+            priority_bonus += 0.9
+
+        if source_type in ("README", "MANIFEST") and mode in ("location", "flow", "file"):
+            priority_bonus += 0.8
             
+        if source_type in ("ENTRYPOINT", "ROUTER", "SERVICE") and mode in ("location", "flow"):
+            priority_bonus -= 0.5
+
+        basename = os.path.basename(path).lower()
+        
+        if active_signals and any(x in path for x in active_signals):
+            priority_bonus -= 0.40   
+        elif any(x in path for x in HIGH_SIGNAL):
+            priority_bonus -= 0.10   
+            
+        if any(x in basename for x in ["utils", "helpers", "common", "shared", "base", "index"]):
+            if not active_signals or not any(x in path for x in active_signals):
+                priority_bonus += 0.30
+                
+        if any(x in path for x in LOW_SIGNAL) and not is_test_file(path): 
+            priority_bonus += 0.60
+
         depth = path.count("/")
-        if depth <= 2:
-            priority_bonus -= 0.25
+        if depth <= 2: priority_bonus -= 0.25
 
         boost = 0
-        if any(x in path for x in ROOT_PRIORITY):
-            boost -= 0.4
+        if any(x in path for x in ROOT_PRIORITY): boost -= 0.4
 
-        source_type = meta.get("source_type", determine_source_type(path))
         weight = SOURCE_WEIGHTS.get(source_type, 1.0)
-        
         adjusted_score = dist / weight 
         
-        if any(p in path for p in HIGH_VALUE_PATHS):
-            adjusted_score *= 0.50
+        bias = MODE_TYPE_BIAS.get(mode, {}).get(source_type, 1.0)
+        adjusted_score *= bias
+
+        if any(p in path for p in HIGH_VALUE_PATHS): adjusted_score *= 0.50
+        if any(x in path for x in INFRA_FILES): adjusted_score *= 1.8
             
-        if any(x in path for x in INFRA_FILES):
-            adjusted_score *= 1.8
-            
-        adjusted_score -= (meta.get("import_count", 0) * 0.03)
+        adjusted_score -= (meta.get("import_count", 0.0) * 1.5) 
         final_score = adjusted_score + priority_bonus + boost
 
         ranked_docs.append((final_score, Document(page_content=text, metadata=meta)))
@@ -1167,140 +904,71 @@ def retrieve_chunks(state: State):
     ranked_docs.sort(key=lambda x: x[0])
     top_docs = [d[1] for d in ranked_docs[:80]] 
 
-    ARCHITECTURE_PRIORITY = {
-        "README": 5,
-        "MANIFEST": 4,
-        "ENTRYPOINT": 3,
-        "ROUTER": 3,
-        "SERVICE": 3,
-        "STORE": 2,
-        "API": 2,
-        "CODE": 1,
-        "OTHER": 1,
-    }
-
     file_counts = {}
-    type_counts = {}
-    final_docs = essential_docs.copy()
-
     infra_count = 0
+    final_docs = []
+
+    for doc in essential_docs:
+        file_path = doc.metadata.get("file", "")
+        source_type = doc.metadata.get("source_type", determine_source_type(file_path))
+        
+        if source_type == "README" and file_counts.get(file_path, 0) >= readme_cap:
+            continue
+            
+        per_file_limit = 2
+        if file_counts.get(file_path, 0) >= per_file_limit:
+            continue
+            
+        file_counts[file_path] = file_counts.get(file_path, 0) + 1
+        final_docs.append(doc)
+
+    PER_FILE_LIMITS = {
+        "general":    {"CODE": 1, "UI_COMPONENT": 1, "SERVICE": 2, "ROUTER": 2},
+        "conceptual": {"CODE": 3, "UI_COMPONENT": 2, "SERVICE": 3, "ROUTER": 3},
+        "flow":       {"CODE": 3, "SERVICE": 3, "ROUTER": 3, "UI_COMPONENT": 1},
+        "location":   {"CODE": 2, "SERVICE": 2, "ROUTER": 2, "UI_COMPONENT": 1},
+    }
 
     for doc in top_docs:
         file_path = doc.metadata.get("file", "")
         low_fp = file_path.lower()
+        source_type = doc.metadata.get("source_type", determine_source_type(file_path))
         
-        source_type = doc.metadata.get(
-            "source_type",
-            determine_source_type(file_path)
-        )
+        if source_type == "README" and file_counts.get(file_path, 0) >= readme_cap:
+            continue
         
-        is_infra = any(x in low_fp for x in INFRA_FILES)
-        if is_infra:
+        chunks_from_file = file_counts.get(file_path, 0)
+        hard_limit = PER_FILE_LIMITS.get(mode, {}).get(source_type, 2)
+
+        if chunks_from_file >= hard_limit:
+            continue
+            
+        if any(x in low_fp for x in INFRA_FILES):
             if infra_count >= 4:
                 continue
             infra_count += 1
 
-        per_file_limit = 1 if source_type in [
-            "CODE",
-            "OTHER"
-        ] else 2
-
-        if file_counts.get(file_path, 0) >= per_file_limit:
-            continue
-
-        max_type = ARCHITECTURE_PRIORITY.get(source_type, 1) * 2
-
-        if type_counts.get(source_type, 0) >= max_type:
-            continue
-
-        file_counts[file_path] = file_counts.get(file_path, 0) + 1
-        type_counts[source_type] = type_counts.get(source_type, 0) + 1
-
+        file_counts[file_path] = chunks_from_file + 1
         final_docs.append(doc)
 
     limit = 50 if mode == "general" else 20
     return {"retrieved_chunks": final_docs[:limit]}
 
 # ─── Explain code (history-aware) ────────────────────────────────────────────
-BASE_PROMPT = """
-You are a senior software engineer analyzing a real codebase.
-
-GENERAL RULES:
-- Use ONLY the provided repository context
-- Do NOT invent files, classes, functions, APIs, or features
-Differentiate between:
-    - directly stated
-    - strongly supported by multiple files
-    - weakly inferred
-    - unsupported
-- Separate direct evidence from inference
-- Do not present inferred behavior as confirmed fact
-- Prefer concise, grounded explanations over broad narratives
-
-NEVER:
-- use promotional wording
-- describe the repository as "robust", "powerful", "flexible", "scalable", or "comprehensive"
-- claim scalability, maintainability, production readiness, or extensibility
-- describe inferred production characteristics
-- infer reliability/performance goals unless explicitly implemented
-- generalize implementation details into platform claims
-- convert technical behavior into marketing summaries
-
-BAD:
-"robust real-time platform"
-"designed for low latency"
-"scalable architecture"
-"comprehensive system"
-
-GOOD:
-"implements WebSocket connection management with reconnection handling"
-"contains pipelines for article ingestion and processing"
-
-REPOSITORY ANALYSIS RULES:
-- Prioritize repository purpose over implementation details
-- Prefer README/docs/root manifests over internal utility files
-- Describe the primary application before subsystems
-- Avoid exhaustive file-by-file summaries
-- Treat filenames alone as weak evidence
-- Architectural conclusions must be supported by multiple signals
-
-SOURCE PRIORITY:
-1. README and documentation
-2. package.json / Cargo.toml / manifests
-3. application entrypoints
-4. core services/modules
-5. utility/internal implementation files
-"""
 
 STOPWORDS = {"how", "does", "what", "is", "the", "a", "an", "where"}
 
 def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> List[Document]:
-    keywords = [k for k in query.lower().split()
-                if k not in STOPWORDS and len(k) > 3]
-    
+    keywords = [k for k in query.lower().split() if k not in STOPWORDS and len(k) > 3]
     priority, rest = [], []
     seen_content = set() 
     
-    NOISE_PATHS = [
-        "node_modules", ".cache", "vendor", "tmp", ".venv", "site-packages",
-        ".vite", "vite/deps", ".nuxt", "storybook-static",
-        "/ui/", "/icons/", "/styles/", "button.tsx", "card.tsx", 
-        "dialog.tsx", "input.tsx", "button.js", "card.js", "dialog.js", "input.js"
-    ]
-    
-    DOWNRANK_PATHS = [
-        "test", "tests", "__tests__", "spec", "fixture", "fixtures",
-        "mock", "mocks", "example", "examples", "sample", "samples",
-        "demo", "coverage", ".next", "dist", "build", "docs"
-    ]
-
-    NOISE_CONTENT = [
-        "i can't assist with that", "openai", "chatgpt",
-        "assistant", "lorem ipsum",
-    ]
+    NOISE_PATHS = ["node_modules", ".cache", "vendor", "tmp", ".venv", "site-packages", ".vite", "vite/deps", ".nuxt", "storybook-static", "/ui/", "/icons/", "/styles/", "button.tsx", "card.tsx", "dialog.tsx", "input.tsx", "button.js", "card.js", "dialog.js", "input.js"]
+    DOWNRANK_PATHS = ["coverage", ".next", "dist", "build", "docs"]
+    NOISE_CONTENT = ["i can't assist with that", "openai", "chatgpt", "assistant", "lorem ipsum"]
 
     for doc in chunks:
-        fp   = doc.metadata.get("file", "").lower()
+        fp = doc.metadata.get("file", "").lower()
         text = doc.page_content.lower()
 
         fingerprint = text[:200]  
@@ -1308,13 +976,10 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
             continue
         seen_content.add(fingerprint)  
 
-        if any(x in fp for x in NOISE_PATHS):
-            continue
-
-        if any(x in text for x in NOISE_CONTENT):
-            continue
+        if any(x in fp for x in NOISE_PATHS): continue
+        if any(x in text for x in NOISE_CONTENT): continue
             
-        if any(x in fp for x in DOWNRANK_PATHS) or "/pages/" in fp:
+        if is_test_file(fp) or any(x in fp for x in DOWNRANK_PATHS) or "/pages/" in fp:
             rest.append(doc)
             continue
         
@@ -1325,27 +990,31 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
             rest.append(doc)
 
     final = priority + rest
-    
-    # Dynamic limit based on mode
     limit = 50 if mode == "general" else 15
-    
     return (final if final else chunks[:limit])[:limit]
 
 
-def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document]]:
-    """Single source of truth for building the LLM prompt context."""
+def synthesize_chunks(chunks: List[Document], query: str, mode: str) -> str:
+    # SKIPPED: The expensive synthesis LLM call.
+    # Just format and return the raw chunks for the main generation step.
+    chunk_text = "\n\n".join(
+        f"FILE: {d.metadata.get('file', 'unknown')}\nCODE:\n{d.page_content[:600]}"
+        for d in chunks
+    )
+    return f"RAW CHUNKS:\n{chunk_text}"
+
+
+def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], str]:
     mode = state.get("mode", "general")
     history = state.get("chat_history", [])
 
-    # 1. Setup Chat Mode Messages (No RAG context needed)
     if mode == "chat":
         messages = [{"role": "system", "content": CHAT_MODE_PROMPT}]
         for turn in history:
             messages.append({"role": turn["role"], "content": turn["content"]})
         messages.append({"role": "user", "content": state['query']})
-        return messages, []
+        return messages, [], ""
 
-    # 2. Extract Metadata & Context for RAG Modes
     all_files = state.get("files", [])
     has_readme = any("readme" in os.path.basename(f).lower() for f in all_files)
     has_manifest = any(
@@ -1359,46 +1028,29 @@ def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document]]:
 
     metadata_context = f"""
     REPOSITORY METADATA:
-    - Top-level README present in repository: {has_readme}
-    - Package manifests present in repository: {has_manifest}
-    - Standard entrypoints present in repository: {has_entrypoints}
+    - Top-level README present: {has_readme}
+    - Package manifests present: {has_manifest}
+    - Standard entrypoints present: {has_entrypoints}
     """
 
     docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
-    max_chars = 8000 if mode == "general" else 4000
-
-    raw_context = "\n\n".join(
-        f"FILE: {d.metadata['file']}\nCODE:\n{d.page_content[:max_chars]}"
-        for d in docs
-    )
+    
+    raw_context = synthesize_chunks(docs, state["query"], mode)
     
     repo_signals_text = build_repository_profile(all_files)
-
-    # 3. Evidence Extraction (General Mode Only)
-    if mode == "general":
-        evidence_response = llm.invoke([
-            SystemMessage(content=EVIDENCE_EXTRACTION_PROMPT),
-            HumanMessage(content=f"REPOSITORY CONTEXT:\n{raw_context}")
-        ])
-        verified_evidence = evidence_response.content
-    else:
-        verified_evidence = "N/A"
 
     context = f"""
 {metadata_context}
 
 {repo_signals_text}
 
-VERIFIED REPOSITORY EVIDENCE:
-{verified_evidence}
-
-RAW REPOSITORY CONTEXT:
 {raw_context}
 """
 
     instruction = {
         "flow": FLOW_ANALYSIS_PROMPT,
         "location": LOCATION_PROMPT,
+        "conceptual": CONCEPTUAL_PROMPT,
         "general": GENERAL_REPO_PROMPT,
     }.get(mode, GENERAL_REPO_PROMPT)
 
@@ -1407,54 +1059,57 @@ RAW REPOSITORY CONTEXT:
     messages = [{"role": "system", "content": system_prompt}]
     for turn in history:
         messages.append({"role": turn["role"], "content": turn["content"]})
-    messages.append({
-        "role": "user",
-        "content": f"===== REPOSITORY CONTEXT =====\n{context}\n===== END =====\n\nBEFORE YOU ANSWER - HARD RULES:\n1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n2. NEVER start your response with \"The codebase appears to be...\"\n3. NEVER write: possibly, likely, appears, seems, suggests, probably.\n4. Start with a direct one-sentence statement of what this code does.\n5. State only what you can see in the context above.\n\nQuestion:\n{state['query']}"
-    })
     
-    return messages, docs
+    prompt_tail = (
+        f"===== REPOSITORY CONTEXT =====\n{context}\n===== END =====\n\n"
+        "BEFORE YOU ANSWER - HARD RULES:\n"
+        "1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n"
+        "2. Start by directly answering the question. Only describe what the app does if the question is a general overview request.\n"
+        "3. State only what you can see in the context above.\n"
+        f"\nQuestion:\n{state['query']}"
+    )
+
+    if mode == "general":
+        prompt_tail += "\n\nAfter answering, suggest 3 specific follow-up questions a developer would ask next. Return as JSON array."
+
+    messages.append({"role": "user", "content": prompt_tail})
+    
+    return messages, docs, raw_context
 
 def _handle_streaming(messages):
-    """Helper generator for streaming responses."""
     stream = ollama.chat(
         model="qwen2.5-coder:7b",
         messages=messages,
         stream=True,
     )
-
     full_answer = ""
     for chunk in stream:
         token = chunk["message"]["content"]
         full_answer += token
         yield {"token": token, "full_answer": full_answer}
-
     yield {"token": "", "full_answer": full_answer, "final": True}
 
 @traceable(run_type="llm", name="explain_code")
 def explain_code_unified(state: State, stream: bool = False):
-    messages, docs = prepare_explain_messages(state)
+    messages, docs, raw_context = prepare_explain_messages(state)
     
     if stream:
         return _handle_streaming(messages)
     
-    # Map plain dicts to Langchain Message objects for the sync invoke
     lc_messages = []
     for m in messages:
         if m["role"] == "system": lc_messages.append(SystemMessage(content=m["content"]))
         elif m["role"] == "user": lc_messages.append(HumanMessage(content=m["content"]))
         elif m["role"] == "assistant": lc_messages.append(AIMessage(content=m["content"]))
 
+    # Main LLM generation call
     response = llm.invoke(lc_messages)
+    final_answer = response.content
 
-    # Anti-hallucination review
-    if state.get("mode") != "chat":
-        review_response = llm.invoke([
-            SystemMessage(content=ANTI_HALLUCINATION_REVIEW_PROMPT),
-            HumanMessage(content=response.content)
-        ])
-        final_answer = review_response.content
-    else:
-        final_answer = response.content
+    # REMOVED: The fact-review LLM pass. We just return final_answer now.
+
+    if state.get("mode") == "general" and len(docs) < 10:
+        final_answer = f"> **Note:** Only {len(docs)} relevant files were found. This answer may be incomplete.\n\n" + final_answer
 
     sources = [{"file": d.metadata.get("file", "unknown"), "preview": d.page_content[:500]} for d in docs[:5]]
 
@@ -1483,7 +1138,6 @@ def load_repo_only(repo_path: str, custom_name: Optional[str] = None, parent_run
     state = ingest_repo({"repo_path": raw_input})
     resolved_path = state.get("repo_path", raw_input)
     
-    # Pass the parameter instead of hardcoding True
     index_code({**state, "repo_path": resolved_path, "force_reindex": force_reindex})
     add_repository(path=resolved_path, name=repo_name)
 
@@ -1531,7 +1185,6 @@ def run_query(
             if "answer" in node_output:
                 answer = node_output["answer"]
 
-    # --- MOVED OUTSIDE THE LOOP ---
     add_message(conversation_id, "user", query, mode=None)
     add_message(conversation_id, "assistant", answer, mode=final_state.get("mode"))
 

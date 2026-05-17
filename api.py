@@ -242,7 +242,7 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
             state_for_explain = {**inputs, **current_state}
             
             # Run the prompt preparation in a background thread so it doesn't block FastAPI
-            messages, _ = await loop.run_in_executor(
+            messages, _, _ = await loop.run_in_executor(
                 None, 
                 lambda: prepare_explain_messages(state_for_explain)
             )

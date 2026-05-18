@@ -115,8 +115,8 @@ You are a senior software engineer analyzing a real codebase.
 GENERAL RULES:
 - Use ONLY the provided repository context
 - Do NOT invent files, classes, functions, APIs, or features
-- Differentiate between directly stated, strongly supported by multiple files, weakly inferred, and unsupported.
-- Separate direct evidence from inference. Explicitly mark any inferences with the label "(inferred)".
+- Mark WEAK inferences inline with (inferred) — never output a table of claims
+- NEVER output an "Evidence Table" or any claim/confidence table in any format
 - Prefer concise, grounded explanations over broad narratives
 - NEVER use promotional wording (e.g., "robust", "powerful", "flexible", "scalable", or "comprehensive")
 """
@@ -133,9 +133,11 @@ INSTRUCTIONS
 - Then: the key files a new engineer should read first
 - Provide inline citations for your claims (e.g., "The auth flow starts in `routes/auth.ts`").
 - Use concrete names from the code, not abstractions.
-- Before answering, fill in this evidence table (do not output it):
-| Claim | Source file | Confidence |
-Then write your answer using ONLY claims with EXPLICIT or STRONG confidence.
+
+BEFORE ANSWERING: internally assess each claim's confidence as EXPLICIT, STRONG, WEAK, or UNSUPPORTED.
+Only include EXPLICIT and STRONG claims in your final answer.
+Mark WEAK inferences with (inferred).
+DO NOT output a table or list of claims — just use this assessment to filter your answer.
 
 ━━━━━━━━━━━━━━━━━━━━
 CONSTRAINTS
@@ -230,51 +232,6 @@ RULES:
 - Prefer concrete implementation details over abstractions
 """
 
-STRUCTURAL_RETRIEVAL_PROMPT = """
-You are selecting the MOST architecturally important repository files.
-
-Prioritize:
-1. README files
-2. package.json / Cargo.toml / pyproject.toml
-3. entrypoints
-4. routers
-5. services
-6. API handlers
-7. orchestration files
-8. runtime/bootstrap files
-9. state management
-10. persistence layers
-
-AVOID:
-- tests
-- examples
-- generated files
-- fixtures
-- docs unrelated to architecture
-- node_modules
-- vendor code
-- temporary files
-- cached outputs
-- mock files
-
-Your goal is repository reconstruction, not semantic similarity.
-"""
-
-FACT_REVIEW_PROMPT = """
-You are validating a repository analysis draft against the retrieved context.
-
-Your task:
-Remove ONLY claims that are directly contradicted by the context,
-or that invent specific files, functions, or APIs not present.
-
-DO NOT remove:
-- inferences clearly labeled as (inferred)
-- architectural patterns named from component/type naming
-- domain concepts synthesized from multiple files
-
-Preserve all (inferred) labels. Do not add new claims.
-"""
-
 CLASSIFIER_SYSTEM = """
 You are a code query classifier.
 Reply with EXACTLY one word:
@@ -321,7 +278,7 @@ class State(TypedDict):
     trace_url: Optional[str]
     force_reindex: Optional[bool]
     use_reranking: Optional[bool]
-
+    repo_profile: Optional[dict]
 
 # ─── Source Weighting Helpers ────────────────────────────────────────────────
 SOURCE_WEIGHTS = {
@@ -337,68 +294,144 @@ SOURCE_WEIGHTS = {
     "OTHER": 1.0
 }
 
+BUSINESS_LOGIC_KEYWORDS = {
+    "workflow", "execution", "trigger", "pipeline", "agent", "task",
+    "automation", "scheduler", "node", "edge", "graph", "canvas",
+    "create", "delete", "update", "mutation", "run", "dispatch"
+}
+
+BUSINESS_DIRS = {"/features/", "/domain/", "/core/", "/engine/", "/workflow/", "/services/"}
+INFRA_DIRS = {"/config/", "/instrumentation/", "/styles/", "/providers/", "/theme/"}
+
+def business_score(path: str, content: str) -> float:
+    score = 0.0
+    text_lower = content.lower()
+    path_lower = path.lower()
+    
+    keyword_hits = sum(1 for k in BUSINESS_LOGIC_KEYWORDS if k in text_lower)
+    score -= keyword_hits * 0.08
+    
+    if any(d in path_lower for d in BUSINESS_DIRS):
+        score -= 0.4
+    if any(d in path_lower for d in INFRA_DIRS):
+        score += 0.6
+        
+    return score
+
+ENTRYPOINT_FILES = {
+    "main.rs", "lib.rs", "mod.rs",           
+    "main.py", "app.py", "manage.py",         
+    "wsgi.py", "asgi.py", "cli.py",
+    "index.js", "index.ts", "app.js",         
+    "app.ts", "server.js", "server.ts",
+    "main.go", "cmd.go",                       
+    "Main.java", "Application.java",           
+    "Program.cs", "Startup.cs",               
+    "main.cpp", "main.c",                     
+    "index.php", "bootstrap.php",             
+}
+
+ENTRYPOINT_DIRS = [
+    "/main.", "/server.", "/cli.", "/bootstrap.",
+    "/cmd/", "/bin/", "/entrypoint."
+]
+
+ROUTER_SIGNALS = [
+    "router", "routes", "routing", "navigation",
+    "urls.py", "routes.rb",                   
+    "endpoints", "handlers", "controllers",
+]
+
+SERVICE_SIGNALS = [
+    "service", "services", "provider", "gateway",
+    "controller", "usecase", "use_case",
+    "repository", "repo", "adapter",
+    "dependency", "deps", "dependencies",
+    "interactor", "manager",
+]
+
+STORE_SIGNALS = [
+    "store", "redux", "zustand", "context",
+    "reducer", "state", "atom", "signal",
+    "mobx", "pinia", "vuex",
+]
+
+API_SIGNALS = [
+    "api", "rpc", "grpc", "graphql",
+    "rest", "endpoint", "mutation", "query",
+    "resolver", "schema",
+]
+
+MANIFEST_FILES = {
+    "package.json", "cargo.toml", "pyproject.toml",
+    "requirements.txt", "setup.py", "setup.cfg",
+    "go.mod", "pom.xml", "build.gradle",
+    "gemfile", "composer.json", "pubspec.yaml",
+    "mix.exs", "project.clj", "stack.yaml",
+    "dockerfile", "docker-compose.yml",
+    "docker-compose.yaml", ".env.example",
+    "vite.config.ts", "vite.config.js",
+    "webpack.config.js", "tsconfig.json",
+    "makefile", "justfile", "taskfile.yml",
+}
+
 def determine_source_type(file_path: str) -> str:
     low_path = file_path.lower()
+    basename = os.path.basename(low_path)
     
-    if "readme" in low_path:
+    if "readme" in basename:
         return "README"
-        
-    if any(x in low_path for x in [
-        "package.json",
-        "cargo.toml",
-        "requirements.txt",
-        "pyproject.toml",
-        "dockerfile",
-        "compose.yml",
-        "vite.config",
-        "tsconfig",
-    ]):
+    
+    if basename in MANIFEST_FILES:
         return "MANIFEST"
-        
-    ENTRYPOINT_PATTERNS = [
-        "/main.",
-        "/server.",
-        "/cli.",
-        "/bootstrap.",
-        "/app.py",
-        "/manage.py",
-        "/wsgi.py",
-        "/asgi.py",
-    ]
-    if any(p in low_path for p in ENTRYPOINT_PATTERNS):
+    
+    if basename in ENTRYPOINT_FILES or any(p in low_path for p in ENTRYPOINT_DIRS):
         return "ENTRYPOINT"
-
-    if any(x in low_path for x in ["router", "routes", "navigation"]):
+    
+    if any(x in low_path for x in ROUTER_SIGNALS):
         return "ROUTER"
-
-    if any(x in low_path for x in ["service", "client", "provider", "gateway", "controller", "dependencies", "deps", "dependency"]):
+    
+    if any(x in low_path for x in SERVICE_SIGNALS):
         return "SERVICE"
-
-    if any(x in low_path for x in ["store", "redux", "zustand", "context", "reducer"]):
+    
+    if any(x in low_path for x in STORE_SIGNALS):
         return "STORE"
-
-    if any(x in low_path for x in ["api", "rpc", "grpc"]):
+    
+    if any(x in low_path for x in API_SIGNALS):
         return "API"
-        
-    if any(x in low_path for x in ["/components/", ".tsx", ".jsx", "/views/"]):
+    
+    if any(x in low_path for x in ["/components/", "/views/", "/pages/", "/screens/", "/widgets/"]):
         return "UI_COMPONENT"
-         
-    if file_path.endswith((".py", ".js", ".ts", ".rs", ".go")): 
+    
+    CODE_EXTS = {
+        ".py", ".js", ".ts", ".tsx", ".jsx",
+        ".rs", ".go", ".java", ".cs", ".cpp",
+        ".c", ".rb", ".php", ".swift", ".kt",
+        ".scala", ".ex", ".exs", ".clj", ".hs",
+        ".lua", ".r", ".jl", ".dart", ".zig",
+    }
+    if any(file_path.endswith(ext) for ext in CODE_EXTS):
         return "CODE"
-        
+    
     return "OTHER"
 
 def is_test_file(path: str) -> bool:
-    basename = os.path.basename(path)
-    return (
-        ".test." in basename or
-        ".spec." in basename or
-        "_test." in basename or
-        "/__tests__/" in path or
-        "/tests/" in path or
-        "/test/" in path or
-        basename.startswith("test_")
-    )
+    basename = os.path.basename(path).lower()
+    path_lower = path.lower()
+    return any([
+        ".test." in basename,
+        ".spec." in basename,
+        "_test." in basename,
+        "test_" in basename,
+        "/__tests__/" in path_lower,
+        "/tests/" in path_lower,
+        "/test/" in path_lower,
+        "/spec/" in path_lower,         
+        "/specs/" in path_lower,
+        "/__mocks__/" in path_lower,    
+        "/testdata/" in path_lower,     
+        "/fixtures/" in path_lower,
+    ])
 
 def is_noise_for_query(path: str, query: str) -> bool:
     basename = os.path.basename(path).lower()
@@ -406,7 +439,13 @@ def is_noise_for_query(path: str, query: str) -> bool:
     query_is_about_errors = any(w in query.lower() for w in ["error", "exception", "500", "handler"])
     return is_error_file and not query_is_about_errors
 
-def build_repository_profile(files: List[str]) -> str:
+def normalize_path(path: str, repo_path: str) -> str:
+    """Strip temp clone prefix, returning a clean repo-relative path."""
+    if repo_path and path.startswith(repo_path):
+        return path[len(repo_path):].lstrip("/")
+    return re.sub(r'^/tmp/tmp[a-zA-Z0-9_]+/', '', path)
+
+def build_repository_profile(files: List[str], repo_path: str = "") -> str:
     folder_counts = Counter()
     noun_counts = Counter()
 
@@ -419,7 +458,9 @@ def build_repository_profile(files: List[str]) -> str:
     }
 
     for f in files:
-        low_fp = f.lower()
+        # Normalize the path before analyzing directory structure
+        norm_f = normalize_path(f, repo_path)
+        low_fp = norm_f.lower()
         
         dir_path = os.path.dirname(low_fp)
         if dir_path and dir_path not in ['.', 'src', 'app', 'lib', 'public']:
@@ -452,8 +493,8 @@ def build_repository_profile(files: List[str]) -> str:
         ("\n".join(top_infra) if top_infra else "- None detected")
     )
 
-# ─── AST Splitter ────────────────────────────────────────────────────────────
-def ast_split_python(content: str, file_path: str) -> list[Document]:
+# ─── AST Splitters ───────────────────────────────────────────────────────────
+def ast_split_python(content: str, file_path: str) -> list[Document] | None:
     try:
         tree = ast.parse(content)
         chunks = []
@@ -471,6 +512,122 @@ def ast_split_python(content: str, file_path: str) -> list[Document]:
         return chunks if chunks else None
     except SyntaxError:
         return None
+
+def ast_split_javascript(content: str, file_path: str) -> list[Document] | None:
+    """Heuristic splitter for JS/TS — splits on function/class declarations."""
+    chunks = []
+    pattern = re.compile(
+        r'((?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+\w+|class\s+\w+)[^{]*\{)',
+        re.MULTILINE
+    )
+    matches = list(pattern.finditer(content))
+    if not matches:
+        return None
+    
+    lines = content.splitlines(keepends=True)
+    for i, match in enumerate(matches):
+        start_char = match.start()
+        end_char = matches[i+1].start() if i+1 < len(matches) else len(content)
+        chunk_text = content[start_char:end_char][:1200]
+        
+        chunks.append(Document(
+            page_content=chunk_text,
+            metadata={"file": file_path, "symbol": match.group()[:60], "type": "function_or_class"}
+        ))
+    return chunks if chunks else None
+
+def ast_split_go(content: str, file_path: str) -> list[Document] | None:
+    """Heuristic splitter for Go — splits on func declarations."""
+    pattern = re.compile(r'^func\s+(?:\([^)]+\)\s+)?\w+', re.MULTILINE)
+    matches = list(pattern.finditer(content))
+    if not matches:
+        return None
+    
+    chunks = []
+    for i, match in enumerate(matches):
+        start = match.start()
+        end = matches[i+1].start() if i+1 < len(matches) else len(content)
+        chunk_text = content[start:end][:1200]
+        chunks.append(Document(
+            page_content=chunk_text,
+            metadata={"file": file_path, "symbol": match.group(), "type": "func"}
+        ))
+    return chunks if chunks else None
+
+def ast_split_rust(content: str, file_path: str) -> list[Document] | None:
+    """Heuristic splitter for Rust — splits on fn/impl/struct/enum."""
+    pattern = re.compile(
+        r'^(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?(?:fn|impl|struct|enum|trait)\s+\w+',
+        re.MULTILINE
+    )
+    matches = list(pattern.finditer(content))
+    if not matches:
+        return None
+    
+    chunks = []
+    for i, match in enumerate(matches):
+        start = match.start()
+        end = matches[i+1].start() if i+1 < len(matches) else len(content)
+        chunk_text = content[start:end][:1200]
+        chunks.append(Document(
+            page_content=chunk_text,
+            metadata={"file": file_path, "symbol": match.group(), "type": "item"}
+        ))
+    return chunks if chunks else None
+
+def smart_split(content: str, file_path: str) -> list[Document] | None:
+    """Dispatch to the right AST splitter based on file extension."""
+    if file_path.endswith(".py"):
+        return ast_split_python(content, file_path)
+    if file_path.endswith((".js", ".ts", ".tsx", ".jsx")):
+        return ast_split_javascript(content, file_path)
+    if file_path.endswith(".go"):
+        return ast_split_go(content, file_path)
+    if file_path.endswith(".rs"):
+        return ast_split_rust(content, file_path)
+    return None
+
+def get_splitter(file_path: str):
+    if file_path.endswith(".py"):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.PYTHON, chunk_size=800, chunk_overlap=150)
+    if file_path.endswith((".js", ".ts", ".tsx", ".jsx")):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.JS, chunk_size=700, chunk_overlap=120)
+    if file_path.endswith(".rs"):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.RUST, chunk_size=800, chunk_overlap=150)
+    if file_path.endswith(".go"):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.GO, chunk_size=800, chunk_overlap=150)
+    if file_path.endswith(".java"):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.JAVA, chunk_size=800, chunk_overlap=150)
+    if file_path.endswith((".c", ".cpp", ".h", ".hpp")):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.CPP, chunk_size=800, chunk_overlap=150)
+    if file_path.endswith(".rb"):
+        return RecursiveCharacterTextSplitter.from_language(
+            language=Language.RUBY, chunk_size=700, chunk_overlap=120)
+    return RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=100)
+
+IMPORT_PATTERNS = [
+    r'(?:from|import|require)\s*\(?[\'"]([^\'"]+)[\'"]\)?',
+    r'use\s+([\w:]+)',
+    r'"([\w./]+)"',
+    r'import\s+([\w.]+)',
+    r'using\s+([\w.]+)',
+    r'require\s+[\'"]([^\'"]+)[\'"]',
+]
+
+def extract_imports(content: str) -> list[str]:
+    results = []
+    for pattern in IMPORT_PATTERNS:
+        matches = re.findall(pattern, content)
+        for m in matches:
+            base = m.split('/')[-1].split('.')[-1].split('::')[-1]
+            results.append(base)
+    return results
 
 # ─── Models ──────────────────────────────────────────────────────────────────
 llm = ChatOllama(
@@ -539,13 +696,33 @@ def clone_repo(repo_url: str) -> str:
 
 # ─── Ingest repo ─────────────────────────────────────────────────────────────
 EXACT_IGNORE_DIRS = {
-    "node_modules", ".git", "dist", "build", "__pycache__", 
-    ".venv", "venv", "env", ".idea", ".vscode", "target", "vendor",
-    ".vite", ".next", ".nuxt", "coverage", "storybook-static", ".cache",
-    "tmp", "logs", "public"
+    "node_modules", ".next", ".nuxt", ".svelte-kit",
+    "dist", "build", ".vite", "storybook-static",
+    "__pycache__", ".venv", "venv", "env",
+    "site-packages", ".pytest_cache", ".mypy_cache",
+    "htmlcov", ".tox",
+    "target",
+    "vendor",
+    ".gradle", ".mvn", "out",
+    ".git", ".idea", ".vscode",
+    "coverage", ".cache", "tmp", "logs",
+    "public", ".terraform", ".serverless",
 }
 
-ALLOWED_EXTS  = (".py", ".js", ".ts", ".tsx", ".md", ".json", ".rs", ".go", ".html", ".css")
+ALLOWED_EXTS = (
+    ".js", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+    ".rs", ".go", ".c", ".cpp", ".h", ".hpp", ".zig",
+    ".java", ".kt", ".scala", ".groovy",
+    ".cs", ".fs",
+    ".py", ".rb", ".php", ".lua", ".r", ".jl",
+    ".swift", ".dart",
+    ".ex", ".exs", ".clj", ".hs", ".elm",
+    ".md", ".mdx", ".rst", ".txt",
+    ".json", ".toml", ".yaml", ".yml",
+    ".html", ".css", ".scss", ".sass",
+    ".sh", ".bash", ".zsh", ".fish",
+    ".ps1", ".bat",
+)
 
 MAX_FILE_SIZE_BYTES = 500 * 1024  
 
@@ -577,16 +754,53 @@ def ingest_repo(state: State):
     return {"files": files, "repo_path": repo_path}
 
 # ─── Classifier ──────────────────────────────────────────────────────────────
+@traceable(run_type="llm", name="detect_entities")
+def detect_entities(state: State) -> dict:
+    sample_files = [f for f in state.get("files", [])
+                    if not is_test_file(f) and f.endswith((".ts", ".py", ".rs", ".go", ".js", ".tsx"))][:40]
+    
+    file_names = "\n".join(os.path.basename(f) for f in sample_files)
+    
+    response = llm.invoke([
+        SystemMessage(content="You are a domain analyst. Reply only in JSON."),
+        HumanMessage(content=f"""
+Given these filenames from a codebase, infer:
+1. The main domain entities (e.g. Workflow, Node, User)
+2. The app's primary purpose in one sentence
+3. The repo type: one of [workflow_app, ai_app, api_server, frontend_app, library, rust_workspace]
+
+Filenames:
+{file_names}
+
+Reply ONLY as JSON:
+{{"purpose": "...", "entities": ["Entity1", "Entity2"], "repo_type": "..."}}
+""")
+    ])
+    
+    try:
+        text = response.content.replace("```json", "").replace("```", "").strip()
+        return {"repo_profile": json.loads(text)}
+    except Exception:
+        return {"repo_profile": {"purpose": "unknown", "entities": [], "repo_type": "general"}}
+
 @traceable(run_type="llm", name="classify_query")
 def classify_query(state: State):
+    query_lower = state["query"].lower()
     response   = llm.invoke([
         SystemMessage(content=CLASSIFIER_SYSTEM),
         HumanMessage(content=state["query"]),
     ])
     raw = response.content.strip().lower()
     
-    if re.search(r'([\w\-\/]+\.(py|ts|tsx|js|rs|go|md|json))', state["query"].lower()):
+    wants_code = any(p in query_lower for p in [
+        "with code", "show code", "code snippet", "implementation", 
+        "source code", "actual code", "how is it implemented"
+    ])
+    
+    if re.search(r'([\w\-\/]+\.(py|ts|tsx|js|rs|go|md|json))', query_lower):
         mode = "file"
+    elif wants_code:
+        mode = "flow"
     elif "flow" in raw:
         mode = "flow"
     elif "conceptual" in raw:
@@ -599,16 +813,6 @@ def classify_query(state: State):
         mode = "general"
         
     return {"mode": mode}
-
-# ─── Splitter ────────────────────────────────────────────────────────────────
-def get_splitter(file_path: str):
-    if file_path.endswith(".py"):
-        return RecursiveCharacterTextSplitter.from_language(
-            language=Language.PYTHON, chunk_size=800, chunk_overlap=150)
-    if file_path.endswith((".js", ".ts", ".tsx")):
-        return RecursiveCharacterTextSplitter.from_language(
-            language=Language.JS, chunk_size=700, chunk_overlap=120)
-    return RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=100)
 
 # ─── Index code ──────────────────────────────────────────────────────────────
 @traceable(run_type="embedding", name="index_code")
@@ -628,9 +832,7 @@ def index_code(state: State):
     for file in state.get("files", []):
         try:
             content = Path(file).read_text(errors="ignore")
-            matches = re.findall(r'(?:from|import|require)\s*\(?[\'"]([^\'"]+)[\'"]\)?', content)
-            for m in matches:
-                base = m.split('/')[-1].split('.')[0]
+            for base in extract_imports(content):
                 import_counts[base] += 1
         except Exception:
             pass
@@ -664,20 +866,17 @@ def index_code(state: State):
                     chunks = [Document(page_content=summary, metadata={"file": file, "source_type": "MANIFEST", "import_count": import_score})]
                 except json.JSONDecodeError:
                     chunks = [Document(page_content=content[:10000], metadata={"file": file, "source_type": "MANIFEST", "import_count": import_score})]
-            elif file.endswith(".py"):
-                ast_chunks = ast_split_python(content, file)
+            else:
+                ast_chunks = smart_split(content, file)
                 if ast_chunks:
                     for chunk in ast_chunks:
                         chunk.metadata.update({"source_type": source_type, "import_count": import_score})
                     chunks = ast_chunks
+                elif source_type in ["MANIFEST", "ENTRYPOINT"]:
+                    chunks = [Document(page_content=content[:10000])]
                 else:
                     splitter = get_splitter(file)
                     chunks = splitter.create_documents([content])
-            elif source_type in ["MANIFEST", "ENTRYPOINT"]:
-                chunks = [Document(page_content=content[:10000])]
-            else:
-                splitter = get_splitter(file)
-                chunks = splitter.create_documents([content])
 
             for i, chunk in enumerate(chunks):
                 doc_id = hashlib.md5(
@@ -793,8 +992,8 @@ def retrieve_chunks(state: State):
                     raw_metas.append(meta)
                     raw_dists.append(dist)
     else:
-        # REDUCED: fetch_n from 120 to 50
-        fetch_n = 50 if mode in ("general", "conceptual") else 30
+        # Reduced from 50/30 to 30/15 to save processing overhead
+        fetch_n = 30 if mode in ("general", "conceptual") else 15
         results = collection.query(
             query_embeddings=[embeddings.embed_query(query)],
             n_results=fetch_n,
@@ -898,11 +1097,16 @@ def retrieve_chunks(state: State):
             
         adjusted_score -= (meta.get("import_count", 0.0) * 1.5) 
         final_score = adjusted_score + priority_bonus + boost
+        
+        # Add business logic scoring
+        final_score += business_score(path, text)
 
         ranked_docs.append((final_score, Document(page_content=text, metadata=meta)))
     
     ranked_docs.sort(key=lambda x: x[0])
-    top_docs = [d[1] for d in ranked_docs[:80]] 
+    
+    # Reduced top_docs slice from [:80] to [:30] to match the new fetch_n limits
+    top_docs = [d[1] for d in ranked_docs[:30]] 
 
     file_counts = {}
     infra_count = 0
@@ -995,13 +1199,21 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
 
 
 def synthesize_chunks(chunks: List[Document], query: str, mode: str) -> str:
-    # SKIPPED: The expensive synthesis LLM call.
-    # Just format and return the raw chunks for the main generation step.
+    if mode == "chat" or not chunks:
+        return ""
+    
     chunk_text = "\n\n".join(
-        f"FILE: {d.metadata.get('file', 'unknown')}\nCODE:\n{d.page_content[:600]}"
-        for d in chunks
+        f"FILE: {d.metadata.get('file', 'unknown')}\n{d.page_content[:500]}"
+        for d in chunks[:20] 
     )
-    return f"RAW CHUNKS:\n{chunk_text}"
+    
+    response = llm.invoke([
+        SystemMessage(content="""Extract only facts directly relevant to the query.
+Output as bullet points. Mark uncertain claims as (inferred). 
+No prose. No framework names unless directly relevant."""),
+        HumanMessage(content=f"Query: {query}\n\nChunks:\n{chunk_text}")
+    ])
+    return response.content
 
 
 def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], str]:
@@ -1026,6 +1238,18 @@ def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], 
         for f in all_files
     )
 
+    repo_profile = state.get("repo_profile", {})
+    entity_context = ""
+    if repo_profile:
+        entity_context = f"""
+## REPOSITORY PROFILE (auto-detected)
+- **Purpose**: {repo_profile.get('purpose', 'unknown')}
+- **Type**: {repo_profile.get('repo_type', 'general')}
+- **Core Entities**: {', '.join(repo_profile.get('entities', []))}
+
+When answering, prioritize explaining these entities and how they relate.
+"""
+
     metadata_context = f"""
     REPOSITORY METADATA:
     - Top-level README present: {has_readme}
@@ -1034,12 +1258,19 @@ def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], 
     """
 
     docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
+    repo_path = state.get("repo_path", "")
     
-    raw_context = synthesize_chunks(docs, state["query"], mode)
+    # Sanitize the file names here before embedding into the prompt
+    raw_context = "\n\n".join(
+        f"FILE: {normalize_path(d.metadata.get('file', 'unknown'), repo_path)}\n{d.page_content[:600]}"
+        for d in docs[:20]
+    )
     
-    repo_signals_text = build_repository_profile(all_files)
+    # Pass the repo_path along to sanitize the structural topology profile
+    repo_signals_text = build_repository_profile(all_files, repo_path)
 
     context = f"""
+{entity_context}
 {metadata_context}
 
 {repo_signals_text}
@@ -1060,17 +1291,60 @@ def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], 
     for turn in history:
         messages.append({"role": turn["role"], "content": turn["content"]})
     
+    no_extras = (
+        "\n4. DO NOT output Follow-up Questions, Evidence Tables, Trade-offs, "
+        "or any closing section not directly answering the question. "
+        "Answer only what was asked, then stop.\n"
+    ) if mode != "general" else ""
+
     prompt_tail = (
         f"===== REPOSITORY CONTEXT =====\n{context}\n===== END =====\n\n"
         "BEFORE YOU ANSWER - HARD RULES:\n"
         "1. Use ## markdown headings. NEVER \"Section Name:\" with a colon.\n"
         "2. Start by directly answering the question. Only describe what the app does if the question is a general overview request.\n"
         "3. State only what you can see in the context above.\n"
+        "4. NEVER output an Evidence Table or claim/confidence table.\n"
+        f"{no_extras}"
         f"\nQuestion:\n{state['query']}"
     )
+    
+    wants_code = any(p in state["query"].lower() for p in [
+        "with code", "show code", "code snippet", "implementation",
+        "source code", "actual code", "how is it implemented", "snippet"
+    ])
+
+    if wants_code:
+        prompt_tail += """\n
+For EACH concept explained, include the most relevant code snippet you can find.
+Format as:
+### ConceptName
+Brief explanation.
+File: `path/to/file`
+If no code is visible in context for a concept, say "Implementation not retrieved."
+"""
 
     if mode == "general":
-        prompt_tail += "\n\nAfter answering, suggest 3 specific follow-up questions a developer would ask next. Return as JSON array."
+        entities = state.get("repo_profile", {}).get("entities", [])
+        entity_hint = f"(focus on: {', '.join(entities)})" if entities else ""
+        
+        prompt_tail += f"""\n
+Structure your answer EXACTLY as:
+
+## What Users Can Do {entity_hint}
+(user-facing capabilities only — no framework names)
+
+## Core Domain Concepts
+(main entities, their relationships, and behavior)
+
+## How It Works
+(execution flow with file citations)
+
+## Infrastructure & Tooling
+(frameworks, DBs, APIs — brief, last)
+
+## Follow-up Questions
+(JSON array of 3 questions)
+"""
 
     messages.append({"role": "user", "content": prompt_tail})
     
@@ -1096,22 +1370,31 @@ def explain_code_unified(state: State, stream: bool = False):
     if stream:
         return _handle_streaming(messages)
     
+    # Map the generic messages to LangChain-specific message classes
     lc_messages = []
     for m in messages:
-        if m["role"] == "system": lc_messages.append(SystemMessage(content=m["content"]))
-        elif m["role"] == "user": lc_messages.append(HumanMessage(content=m["content"]))
-        elif m["role"] == "assistant": lc_messages.append(AIMessage(content=m["content"]))
+        if m["role"] == "system": 
+            lc_messages.append(SystemMessage(content=m["content"]))
+        elif m["role"] == "user": 
+            lc_messages.append(HumanMessage(content=m["content"]))
+        elif m["role"] == "assistant": 
+            lc_messages.append(AIMessage(content=m["content"]))
 
-    # Main LLM generation call
     response = llm.invoke(lc_messages)
     final_answer = response.content
-
-    # REMOVED: The fact-review LLM pass. We just return final_answer now.
 
     if state.get("mode") == "general" and len(docs) < 10:
         final_answer = f"> **Note:** Only {len(docs)} relevant files were found. This answer may be incomplete.\n\n" + final_answer
 
-    sources = [{"file": d.metadata.get("file", "unknown"), "preview": d.page_content[:500]} for d in docs[:5]]
+    # Clean up the backend sources payload before returning it to the client
+    repo_path = state.get("repo_path", "")
+    sources = [
+        {
+            "file": normalize_path(d.metadata.get("file", "unknown"), repo_path), 
+            "preview": d.page_content[:500]
+        } 
+        for d in docs[:5]
+    ]
 
     return {
         "answer": final_answer,
@@ -1120,7 +1403,7 @@ def explain_code_unified(state: State, stream: bool = False):
 
 # ─── Routing ─────────────────────────────────────────────────────────────────
 def route(state: State):
-    return "classify_query" if state.get("ready") else "ingest_repo"
+    return "detect_entities" if state.get("ready") else "ingest_repo"
 
 
 # ─── Load repo ───────────────────────────────────────────────────────────────
@@ -1216,6 +1499,12 @@ def list_repositories() -> list[dict]:
 
 
 # ─── Stream wrappers for each node ──────────────────────────────────────────
+def detect_entities_stream(state):
+    return {
+        "__node__": "detect_entities",
+        **detect_entities(state),
+    }
+
 def classify_query_stream(state):
     return {
         "__node__": "classify_query",
@@ -1241,17 +1530,19 @@ g = StateGraph(State)
 g.add_node("ingest_repo",     ingest_repo)
 g.add_node("index_code",      index_code)
 g.add_node("mark_ready",      lambda state: {"ready": True})
+g.add_node("detect_entities", detect_entities_stream)
 g.add_node("classify_query",  classify_query_stream)
 g.add_node("retrieve_chunks", retrieve_chunks_stream)
 g.add_node("explain_code",    explain_code_stream)
 
 g.add_conditional_edges(START, route, {
-    "ingest_repo"   : "ingest_repo",
-    "classify_query": "classify_query",
+    "ingest_repo"    : "ingest_repo",
+    "detect_entities": "detect_entities",
 })
 g.add_edge("ingest_repo",     "index_code")
 g.add_edge("index_code",      "mark_ready")
-g.add_edge("mark_ready",      "classify_query")
+g.add_edge("mark_ready",      "detect_entities")
+g.add_edge("detect_entities", "classify_query")
 g.add_edge("classify_query",  "retrieve_chunks")
 g.add_edge("retrieve_chunks", "explain_code")
 g.add_edge("explain_code",    END)

@@ -34,6 +34,7 @@ from chromadb.config import Settings
 from langgraph.graph import StateGraph, START, END
 
 from langchain_ollama import ChatOllama
+from model_manager import get_llm, DEFAULT_MODEL_ID
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from langchain_text_splitters import RecursiveCharacterTextSplitter, Language
@@ -52,9 +53,59 @@ from chat_store import (
     get_history_for_llm,
     add_repository,
     get_repositories,
+    update_conversation_model,
+    save_session_summary,    
+    get_repo_summaries, 
 )
 
 init_db()
+
+# ─── Memory helpers ───────────────────────────────────────────────────────────
+def get_windowed_history(conversation_id: str, model_id: str | None = None) -> list[dict]:
+    """
+    Returns chat history with a token-safe sliding window.
+    - Ollama: last 3 pairs (6 messages) — context is tight
+    - Groq/Gemini: last 6 pairs (12 messages) — they can handle more
+    """
+    all_history = get_history_for_llm(conversation_id)
+    
+    provider = (model_id or "ollama/").split("/")[0]
+    max_pairs = 6 if provider in ("groq", "gemini") else 3
+    
+    # Slice to last max_pairs * 2 messages (each pair = 1 user + 1 assistant)
+    return all_history[-(max_pairs * 2):]
+
+def generate_session_summary(conversation_id: str, repo_path: str, model_id: str | None = None) -> str | None:
+    """
+    Summarizes what the user discovered in this session.
+    Only called for cloud providers — never for Ollama.
+    """
+    provider = (model_id or "ollama/").split("/")[0]
+    if provider == "ollama":
+        return None  # skip entirely for local models
+    
+    messages = get_history_for_llm(conversation_id)
+    if len(messages) < 4:  # not enough to summarize
+        return None
+    
+    _llm = get_llm(model_id)
+    
+    history_text = "\n".join(
+        f"{m['role'].upper()}: {m['content'][:400]}"
+        for m in messages
+    )
+    
+    response = _llm.invoke([
+        SystemMessage(content=(
+            "You are summarizing a code exploration session. "
+            "Extract only concrete facts: which files were discussed, "
+            "what bugs or patterns were found, what the user learned. "
+            "Be specific. Max 200 words. No generic statements."
+        )),
+        HumanMessage(content=f"Summarize this session:\n\n{history_text}"),
+    ])
+    
+    return response.content.strip()
 
 FORMAT_INSTRUCTIONS = """
 You MUST format ALL responses using VALID markdown.
@@ -119,6 +170,8 @@ GENERAL RULES:
 - NEVER output an "Evidence Table" or any claim/confidence table in any format
 - Prefer concise, grounded explanations over broad narratives
 - NEVER use promotional wording (e.g., "robust", "powerful", "flexible", "scalable", or "comprehensive")
+"- NEVER list more than 5 items under Infrastructure & Tooling\n"
+"- Every claim must cite a specific file from the context. No file citation = omit the claim.\n"
 """
 
 GENERAL_REPO_PROMPT = """
@@ -279,6 +332,7 @@ class State(TypedDict):
     force_reindex: Optional[bool]
     use_reranking: Optional[bool]
     repo_profile: Optional[dict]
+    model_id: Optional[str]
 
 # ─── Source Weighting Helpers ────────────────────────────────────────────────
 SOURCE_WEIGHTS = {
@@ -304,18 +358,27 @@ BUSINESS_DIRS = {"/features/", "/domain/", "/core/", "/engine/", "/workflow/", "
 INFRA_DIRS = {"/config/", "/instrumentation/", "/styles/", "/providers/", "/theme/"}
 
 def business_score(path: str, content: str) -> float:
+    """
+    Returns an adjustment added to final_score, where LOWER = better rank.
+    Negative values boost a document; positive values penalise it.
+    - Business-logic files (keyword hits, business dirs) get a boost (negative).
+    - Infrastructure files get a penalty (positive).
+    """
     score = 0.0
     text_lower = content.lower()
     path_lower = path.lower()
-    
+
+    # More business-logic keywords → stronger boost (more negative)
     keyword_hits = sum(1 for k in BUSINESS_LOGIC_KEYWORDS if k in text_lower)
     score -= keyword_hits * 0.08
-    
+
+    # Business-logic directories → boost
     if any(d in path_lower for d in BUSINESS_DIRS):
         score -= 0.4
+    # Infrastructure directories → penalty
     if any(d in path_lower for d in INFRA_DIRS):
         score += 0.6
-        
+
     return score
 
 ENTRYPOINT_FILES = {
@@ -524,7 +587,6 @@ def ast_split_javascript(content: str, file_path: str) -> list[Document] | None:
     if not matches:
         return None
     
-    lines = content.splitlines(keepends=True)
     for i, match in enumerate(matches):
         start_char = match.start()
         end_char = matches[i+1].start() if i+1 < len(matches) else len(content)
@@ -630,13 +692,12 @@ def extract_imports(content: str) -> list[str]:
     return results
 
 # ─── Models ──────────────────────────────────────────────────────────────────
-llm = ChatOllama(
-    model="qwen2.5-coder:7b",
-    temperature=0,
-    num_ctx=8192,
-    num_gpu=-1,
-    num_thread=4,
-)
+# Default LLM — overridden per-request via get_llm(model_id) in the query path
+try:
+    llm = get_llm(DEFAULT_MODEL_ID)
+except Exception as e:
+    print(f"[warn] Could not init default LLM at startup: {e}")
+    llm = None
 
 embeddings = HuggingFaceEmbeddings(
     model_name="BAAI/bge-base-en-v1.5",
@@ -646,6 +707,7 @@ embeddings = HuggingFaceEmbeddings(
 
 _chroma_client: Optional[chromadb.PersistentClient] = None
 _collection: Optional[chromadb.Collection] = None
+_current_persist_dir: Optional[str] = None   # track persist_dir ourselves; avoids private API
 
 # ─── ChromaDB helpers ────────────────────────────────────────────────────────
 def get_cache_dir(repo_path: str) -> str:
@@ -656,25 +718,23 @@ def get_collection_name(repo_path: str) -> str:
     return f"repo-{hashlib.md5(repo_path.encode()).hexdigest()[:16]}"
 
 def _get_or_open_collection(repo_path: str) -> chromadb.Collection:
-    global _chroma_client, _collection
+    global _chroma_client, _collection, _current_persist_dir
     persist_dir = get_cache_dir(repo_path)
     coll_name   = get_collection_name(repo_path)
-    if _chroma_client is not None:
-        try:
-            if (
-                os.path.abspath(_chroma_client._settings.persist_directory)
-                == os.path.abspath(persist_dir)
-                and _collection is not None
-                and _collection.name == coll_name
-            ):
-                return _collection
-        except AttributeError:
-            pass
+    if (
+        _chroma_client is not None
+        and _current_persist_dir is not None
+        and os.path.abspath(_current_persist_dir) == os.path.abspath(persist_dir)
+        and _collection is not None
+        and _collection.name == coll_name
+    ):
+        return _collection
     os.makedirs(persist_dir, exist_ok=True)
     _chroma_client = chromadb.PersistentClient(
         path=persist_dir,
         settings=Settings(anonymized_telemetry=False),
     )
+    _current_persist_dir = persist_dir
     _collection = _chroma_client.get_or_create_collection(
         name=coll_name,
         metadata={"hnsw:space": "cosine"},
@@ -761,7 +821,8 @@ def detect_entities(state: State) -> dict:
     
     file_names = "\n".join(os.path.basename(f) for f in sample_files)
     
-    response = llm.invoke([
+    _llm = get_llm(state.get("model_id"))
+    response = _llm.invoke([
         SystemMessage(content="You are a domain analyst. Reply only in JSON."),
         HumanMessage(content=f"""
 Given these filenames from a codebase, infer:
@@ -786,7 +847,8 @@ Reply ONLY as JSON:
 @traceable(run_type="llm", name="classify_query")
 def classify_query(state: State):
     query_lower = state["query"].lower()
-    response   = llm.invoke([
+    _llm = get_llm(state.get("model_id"))
+    response = _llm.invoke([
         SystemMessage(content=CLASSIFIER_SYSTEM),
         HumanMessage(content=state["query"]),
     ])
@@ -873,7 +935,10 @@ def index_code(state: State):
                         chunk.metadata.update({"source_type": source_type, "import_count": import_score})
                     chunks = ast_chunks
                 elif source_type in ["MANIFEST", "ENTRYPOINT"]:
-                    chunks = [Document(page_content=content[:10000])]
+                    chunks = [Document(
+                        page_content=content[:10000],
+                        metadata={"file": file, "source_type": source_type, "import_count": import_score},
+                    )]
                 else:
                     splitter = get_splitter(file)
                     chunks = splitter.create_documents([content])
@@ -939,8 +1004,32 @@ def retrieve_chunks(state: State):
                 include=["documents", "metadatas"]
             )
             if root_results and root_results.get("documents"):
-                for text, meta in zip(root_results["documents"], root_results["metadatas"]):
+                candidates = list(zip(
+                    root_results["documents"],
+                    root_results["metadatas"]
+                ))
+
+                # Score by path depth — root files score highest
+                def root_priority(item):
+                    path = item[1].get("file", "")
+                    norm = normalize_path(path, state.get("repo_path", ""))
+                    depth = norm.count("/")
+                    is_root_readme = norm.lower() in ("readme.md", "readme.txt", "readme.rst")
+                    return (0 if is_root_readme else depth)
+
+                candidates.sort(key=root_priority)
+
+                # Take only top 8, deduplicated by file
+                seen_files = set()
+                for text, meta in candidates:
+                    file = meta.get("file", "")
+                    if file in seen_files:
+                        continue
+                    seen_files.add(file)
                     essential_docs.append(Document(page_content=text, metadata=meta))
+                    if len(essential_docs) >= 8:
+                        break
+
         except Exception:
             pass
 
@@ -961,6 +1050,10 @@ def retrieve_chunks(state: State):
     ]
     is_generic = any(g in query.lower() for g in GENERIC_QUERIES) or len(query.split()) < 4
     
+    # Determine context size once, used in both branches below
+    model_id = state.get("model_id", "")
+    is_large_context = any(x in model_id for x in ["gemini", "70b", "scout", "32b"])
+
     raw_docs, raw_metas, raw_dists = [], [], []
     
     if mode == "general" and is_generic:
@@ -979,7 +1072,7 @@ def retrieve_chunks(state: State):
         # 2. Perform a single batched query to ChromaDB
         r = collection.query(
             query_embeddings=sub_query_embeddings,
-            n_results=20,
+            n_results=40 if is_large_context else 20,
             include=["documents", "metadatas", "distances"],
         )
         
@@ -992,8 +1085,8 @@ def retrieve_chunks(state: State):
                     raw_metas.append(meta)
                     raw_dists.append(dist)
     else:
-        # Reduced from 50/30 to 30/15 to save processing overhead
-        fetch_n = 30 if mode in ("general", "conceptual") else 15
+        fetch_n = (60 if mode in ("general", "conceptual") else 30) if is_large_context else \
+                (30 if mode in ("general", "conceptual") else 15)
         results = collection.query(
             query_embeddings=[embeddings.embed_query(query)],
             n_results=fetch_n,
@@ -1003,7 +1096,10 @@ def retrieve_chunks(state: State):
     
     if not use_reranking:
         docs = [Document(page_content=t, metadata=m) for t, m in zip(raw_docs, raw_metas)]
-        limit = 50 if mode == "general" else 20
+        if is_large_context:
+            limit = 150 if mode == "general" else 60
+        else:
+            limit = 50 if mode == "general" else 20
         return {"retrieved_chunks": (essential_docs + docs)[:limit]}
 
     HIGH_SIGNAL = ["readme", "package.json", "cargo.toml", "pyproject.toml", "main.", "app.", "server.", "index.", "router", "routes", "api", "service", "workflow", "orchestration"]
@@ -1155,6 +1251,7 @@ def retrieve_chunks(state: State):
         file_counts[file_path] = chunks_from_file + 1
         final_docs.append(doc)
 
+    print(f"[retrieve] top files: {[d.metadata.get('file','') for d in final_docs[:10]]}")
     limit = 50 if mode == "general" else 20
     return {"retrieved_chunks": final_docs[:limit]}
 
@@ -1166,6 +1263,8 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
     keywords = [k for k in query.lower().split() if k not in STOPWORDS and len(k) > 3]
     priority, rest = [], []
     seen_content = set() 
+    seen_files: dict[str, int] = {}
+    MAX_CHUNKS_PER_FILE = 2 
     
     NOISE_PATHS = ["node_modules", ".cache", "vendor", "tmp", ".venv", "site-packages", ".vite", "vite/deps", ".nuxt", "storybook-static", "/ui/", "/icons/", "/styles/", "button.tsx", "card.tsx", "dialog.tsx", "input.tsx", "button.js", "card.js", "dialog.js", "input.js"]
     DOWNRANK_PATHS = ["coverage", ".next", "dist", "build", "docs"]
@@ -1178,7 +1277,12 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
         fingerprint = text[:200]  
         if fingerprint in seen_content:  
             continue
-        seen_content.add(fingerprint)  
+        seen_content.add(fingerprint)
+
+        file_path = doc.metadata.get("file", "")
+        if seen_files.get(file_path, 0) >= MAX_CHUNKS_PER_FILE:
+            continue
+        seen_files[file_path] = seen_files.get(file_path, 0) + 1
 
         if any(x in fp for x in NOISE_PATHS): continue
         if any(x in text for x in NOISE_CONTENT): continue
@@ -1198,7 +1302,7 @@ def filter_chunks(chunks: List[Document], query: str, mode: str = "general") -> 
     return (final if final else chunks[:limit])[:limit]
 
 
-def synthesize_chunks(chunks: List[Document], query: str, mode: str) -> str:
+def synthesize_chunks(chunks: List[Document], query: str, mode: str, model_id: str | None = None) -> str:
     if mode == "chat" or not chunks:
         return ""
     
@@ -1207,7 +1311,8 @@ def synthesize_chunks(chunks: List[Document], query: str, mode: str) -> str:
         for d in chunks[:20] 
     )
     
-    response = llm.invoke([
+    _llm = get_llm(model_id)
+    response = _llm.invoke([
         SystemMessage(content="""Extract only facts directly relevant to the query.
 Output as bullet points. Mark uncertain claims as (inferred). 
 No prose. No framework names unless directly relevant."""),
@@ -1219,6 +1324,14 @@ No prose. No framework names unless directly relevant."""),
 def prepare_explain_messages(state: State) -> tuple[list[dict], list[Document], str]:
     mode = state.get("mode", "general")
     history = state.get("chat_history", [])
+
+    model_id = state.get("model_id", "")
+    provider = (model_id or "ollama/").split("/")[0]
+    ltm_block = ""
+    if provider in ("groq", "gemini"):
+        prior_summaries = get_repo_summaries(state.get("repo_path", ""), limit=3)
+        if prior_summaries:
+            ltm_block = "\n## Prior Session Context\n" + "\n---\n".join(prior_summaries) + "\n"
 
     if mode == "chat":
         messages = [{"role": "system", "content": CHAT_MODE_PROMPT}]
@@ -1259,11 +1372,27 @@ When answering, prioritize explaining these entities and how they relate.
 
     docs = filter_chunks(state.get("retrieved_chunks", []), state["query"], mode)
     repo_path = state.get("repo_path", "")
-    
-    # Sanitize the file names here before embedding into the prompt
+
+    # Separate root README from everything else and put it first
+    def _is_root_readme(doc: Document) -> bool:
+        norm = normalize_path(doc.metadata.get("file", ""), repo_path).lower()
+        return norm in ("readme.md", "readme.txt", "readme.rst")
+
+    def _chunk_limit(doc: Document) -> int:
+        if _is_root_readme(doc):
+            return 3000  # root README gets full room
+        source_type = doc.metadata.get("source_type", "")
+        if source_type in ("README", "MANIFEST"):
+            return 1000
+        return 600
+
+    root_readme = [d for d in docs if _is_root_readme(d)]
+    other_docs  = [d for d in docs if not _is_root_readme(d)]
+    ordered_docs = root_readme + other_docs
+
     raw_context = "\n\n".join(
-        f"FILE: {normalize_path(d.metadata.get('file', 'unknown'), repo_path)}\n{d.page_content[:600]}"
-        for d in docs[:20]
+        f"FILE: {normalize_path(d.metadata.get('file', 'unknown'), repo_path)}\n{d.page_content[:_chunk_limit(d)]}"
+        for d in ordered_docs[:20]
     )
     
     # Pass the repo_path along to sanitize the structural topology profile
@@ -1272,7 +1401,7 @@ When answering, prioritize explaining these entities and how they relate.
     context = f"""
 {entity_context}
 {metadata_context}
-
+{ltm_block}
 {repo_signals_text}
 
 {raw_context}
@@ -1291,6 +1420,8 @@ When answering, prioritize explaining these entities and how they relate.
     for turn in history:
         messages.append({"role": turn["role"], "content": turn["content"]})
     
+    # For non-general modes, suppress the follow-up section that the general-mode
+    # prompt template adds below. General mode keeps it intentionally.
     no_extras = (
         "\n4. DO NOT output Follow-up Questions, Evidence Tables, Trade-offs, "
         "or any closing section not directly answering the question. "
@@ -1340,7 +1471,7 @@ Structure your answer EXACTLY as:
 (execution flow with file citations)
 
 ## Infrastructure & Tooling
-(frameworks, DBs, APIs — brief, last)
+(list ONLY frameworks/tools with files visible in the context above. Max 5 items. If you cannot cite a file for it, do not include it.)
 
 ## Follow-up Questions
 (JSON array of 3 questions)
@@ -1350,27 +1481,58 @@ Structure your answer EXACTLY as:
     
     return messages, docs, raw_context
 
-def _handle_streaming(messages):
-    stream = ollama.chat(
-        model="qwen2.5-coder:7b",
-        messages=messages,
-        stream=True,
-    )
-    full_answer = ""
-    for chunk in stream:
-        token = chunk["message"]["content"]
-        full_answer += token
-        yield {"token": token, "full_answer": full_answer}
-    yield {"token": "", "full_answer": full_answer, "final": True}
+def _handle_streaming(messages, model_id: str | None = None):
+    from model_manager import get_llm
+    _llm = get_llm(model_id)
+    # For Ollama models use native ollama.chat for streaming; for others use LangChain
+    provider = (model_id or "ollama/").split("/")[0]
+    if provider == "ollama":
+        model_name = (model_id or "ollama/qwen2.5-coder:7b").split("/", 1)[1]
+        stream = ollama.chat(
+            model=model_name,
+            messages=messages,
+            stream=True,
+        )
+        def _ollama_gen():
+            full_answer = ""
+            for chunk in stream:
+                token = chunk["message"]["content"]
+                full_answer += token
+                yield {"token": token, "full_answer": full_answer}
+            yield {"token": "", "full_answer": full_answer, "final": True}
+        return _ollama_gen()
+    else:
+        # LangChain providers (Groq, Gemini)
+        from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+        lc_messages = []
+        for m in messages:
+            if m["role"] == "system":
+                lc_messages.append(SystemMessage(content=m["content"]))
+            elif m["role"] == "user":
+                lc_messages.append(HumanMessage(content=m["content"]))
+            elif m["role"] == "assistant":
+                lc_messages.append(AIMessage(content=m["content"]))
+
+        def _lc_gen():
+            full_answer = ""
+            for chunk in _llm.stream(lc_messages):
+                token = chunk.content
+                full_answer += token
+                yield {"token": token, "full_answer": full_answer}
+            yield {"token": "", "full_answer": full_answer, "final": True}
+        return _lc_gen()
 
 @traceable(run_type="llm", name="explain_code")
 def explain_code_unified(state: State, stream: bool = False):
     messages, docs, raw_context = prepare_explain_messages(state)
     
+    model_id = state.get("model_id")
     if stream:
-        return _handle_streaming(messages)
+        return _handle_streaming(messages, model_id=model_id)
     
     # Map the generic messages to LangChain-specific message classes
+    from model_manager import get_llm
+    _llm = get_llm(model_id)
     lc_messages = []
     for m in messages:
         if m["role"] == "system": 
@@ -1380,7 +1542,7 @@ def explain_code_unified(state: State, stream: bool = False):
         elif m["role"] == "assistant": 
             lc_messages.append(AIMessage(content=m["content"]))
 
-    response = llm.invoke(lc_messages)
+    response = _llm.invoke(lc_messages)
     final_answer = response.content
 
     if state.get("mode") == "general" and len(docs) < 10:
@@ -1411,24 +1573,24 @@ def route(state: State):
 def load_repo_only(repo_path: str, custom_name: Optional[str] = None, parent_run_tree=None, force_reindex: bool = False):
     with tracing_context(parent=parent_run_tree):
         raw_input = repo_path.strip()
-    
-    if custom_name:
-        repo_name = custom_name
-    else: 
-        clean_path = raw_input.rstrip("/").removesuffix(".git")
-        repo_name = Path(clean_path).name
 
-    state = ingest_repo({"repo_path": raw_input})
-    resolved_path = state.get("repo_path", raw_input)
-    
-    index_code({**state, "repo_path": resolved_path, "force_reindex": force_reindex})
-    add_repository(path=resolved_path, name=repo_name)
+        if custom_name:
+            repo_name = custom_name
+        else:
+            clean_path = raw_input.rstrip("/").removesuffix(".git")
+            repo_name = Path(clean_path).name
 
-    conversation = create_conversation(
-        repo_path=resolved_path,
-        title=f"Welcome to {repo_name}"
-    )
-    
+        state = ingest_repo({"repo_path": raw_input})
+        resolved_path = state.get("repo_path", raw_input)
+
+        index_code({**state, "repo_path": resolved_path, "force_reindex": force_reindex})
+        add_repository(path=resolved_path, name=repo_name)
+
+        conversation = create_conversation(
+            repo_path=resolved_path,
+            title=f"Welcome to {repo_name}"
+        )
+
     return {
         "success": True,
         "repo_path": resolved_path,
@@ -1442,10 +1604,11 @@ def run_query(
     repo_path      : str,
     query          : str,
     conversation_id: str,
+    model_id       : str | None = None,
     parent_run_tree = None,
 ):
     with tracing_context(parent=parent_run_tree):
-        history = get_history_for_llm(conversation_id)
+        history = get_windowed_history(conversation_id, model_id=model_id)
 
         inputs = {
             "repo_path"      : repo_path,
@@ -1453,6 +1616,7 @@ def run_query(
             "ready"          : True,
             "conversation_id": conversation_id,
             "chat_history"   : history,
+            "model_id"       : model_id,
         }
 
     answer      = ""
@@ -1522,7 +1686,6 @@ def explain_code_stream(state):
         "__node__": "explain_code",
         **explain_code_unified(state, stream=False),
     }
-
 
 # ─── Build graph ─────────────────────────────────────────────────────────────
 g = StateGraph(State)

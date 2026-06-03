@@ -8,20 +8,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Optional, AsyncIterator
+from typing import Optional
 
-import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 # <-- ADDED: Imported llm from backend
-from backend import (
+from codebase_chat import (
     app as graph_app,
-    llm,  
+    get_windowed_history,
+    generate_session_summary,
     add_message,
-    get_history_for_llm,
     load_repo_only,
     run_query,
     new_conversation,
@@ -30,9 +29,11 @@ from backend import (
     get_conversation_messages,
     rename_chat,
     delete_chat,
-    prepare_explain_messages,  
+    prepare_explain_messages,
     list_repositories,
 )
+from chat_store import update_conversation_model, save_session_summary
+from model_manager import get_llm, list_models, DEFAULT_MODEL_ID
 
 # <-- ADDED: LangChain message types
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage 
@@ -68,6 +69,7 @@ class RenameRequest(BaseModel):
 
 class QueryRequest(BaseModel):
     query: str
+    model_id: Optional[str] = None   # e.g. "groq/llama-3.1-70b-versatile"
 
 
 # ─── Standard endpoints ───────────────────────────────────────────────────────
@@ -82,6 +84,12 @@ def load_repo(body: LoadRepoRequest):
 @app.get("/repos")
 def list_repos():
     return list_repositories()
+
+@app.get("/models")
+def get_models():
+    """Return all supported models with their availability status."""
+    return list_models()
+
 
 @app.get("/conversations")
 def list_convs():
@@ -126,6 +134,17 @@ def delete_conv(conversation_id: str):
     conv = get_conversation(conversation_id)
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
+
+    # Use the stored last_model_id — works automatically now
+    model_id = conv.get("last_model_id")
+    summary = generate_session_summary(
+        conversation_id=conversation_id,
+        repo_path=conv["repo_path"],
+        model_id=model_id,
+    )
+    if summary:
+        save_session_summary(conv["repo_path"], conversation_id, summary)
+
     delete_chat(conversation_id)
     return {"ok": True}
 
@@ -140,6 +159,7 @@ def query_conv(conversation_id: str, body: QueryRequest):
             repo_path=conv["repo_path"],
             query=body.query,
             conversation_id=conversation_id,
+            model_id=body.model_id,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -155,7 +175,7 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
 
     async def event_generator():
         try:
-            history = get_history_for_llm(conversation_id)
+            history = get_windowed_history(conversation_id, model_id=body.model_id)
 
             inputs = {
                 "repo_path"      : conv["repo_path"],
@@ -163,6 +183,7 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
                 "ready"          : True,
                 "conversation_id": conversation_id,
                 "chat_history"   : history,
+                "model_id"       : body.model_id,
             }
 
             current_state: dict = {}
@@ -222,8 +243,31 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
 
             full_answer = ""
 
-            # <-- CHANGED: Stream natively using the LangChain LLM
-            async for chunk in llm.astream(lc_messages):
+            # Stream using the per-request LLM (supports Ollama, Groq, Gemini)
+            _llm = get_llm(body.model_id)
+
+            # Gemini 2.5 Flash has a thinking phase that can delay the first token
+            # significantly. We wrap iteration in a per-chunk timeout so a genuine
+            # network/API hang surfaces as an error rather than a silent freeze.
+            provider = (body.model_id or "").split("/")[0]
+            FIRST_TOKEN_TIMEOUT = 60 if provider == "gemini" else 30  # seconds
+
+            astream_iter = _llm.astream(lc_messages).__aiter__()
+            first_token = True
+            while True:
+                try:
+                    timeout = FIRST_TOKEN_TIMEOUT if first_token else 30
+                    chunk = await asyncio.wait_for(astream_iter.__anext__(), timeout=timeout)
+                    first_token = False
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    label = "first token" if first_token else "next token"
+                    raise RuntimeError(
+                        f"Gemini timed out waiting for {label} after {timeout}s. "
+                        "This usually means the API is rate-limited or the request is too large. "
+                        "Try again in a few seconds."
+                    )
                 token = chunk.content
                 if token:
                     full_answer += token
@@ -238,14 +282,54 @@ async def stream_query_conv(conversation_id: str, body: QueryRequest):
                 conversation_id, "assistant", full_answer,
                 mode=current_state.get("mode"),
             )
+            # Always persist the resolved model so delete-time summary uses the right provider
+            resolved_model_id = body.model_id or DEFAULT_MODEL_ID
+            update_conversation_model(conversation_id, resolved_model_id)
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+        
+
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
+
+# ─── Auto-title generation ────────────────────────────────────────────────────
+
+class AutoTitleRequest(BaseModel):
+    query: str
+    model_id: Optional[str] = None
+
+@app.post("/conversations/{conversation_id}/generate-title")
+async def generate_title(conversation_id: str, body: AutoTitleRequest):
+    conv = get_conversation(conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    _llm = get_llm(body.model_id)
+
+    messages = [
+        SystemMessage(content=(
+            "You are a chat title generator. "
+            "Given a user's first message, respond with ONLY a concise title (3–6 words). "
+            "Rules: No punctuation at end. No quotes. Title case. "
+            "Never start with 'Chat about' or 'Question about'. "
+            "Examples: 'how does auth middleware work?' → 'Express Auth Middleware Flow'"
+        )),
+        HumanMessage(content=f'Generate a title for: "{body.query}"'),
+    ]
+
+    try:
+        response = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: _llm.invoke(messages)
+        )
+        title = response.content.strip().strip('"')
+        rename_chat(conversation_id, title)
+        return {"title": title}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

@@ -45,6 +45,7 @@ def init_db() -> None:
                 id          TEXT PRIMARY KEY,
                 title       TEXT NOT NULL,
                 repo_path   TEXT NOT NULL,
+                last_model_id TEXT,
                 created_at  TEXT NOT NULL,
                 updated_at  TEXT NOT NULL
             );
@@ -74,22 +75,22 @@ def init_db() -> None:
             )
             """
         )
+        init_summaries_table(conn)
         conn.commit()
 
 
 # ── conversations ─────────────────────────────────────────────────────────────
 
 def create_conversation(repo_path: str, title: str = "New chat") -> dict:
-    """Create a new conversation and return it as a dict."""
     now  = _now()
     cid  = str(uuid.uuid4())
     with _connect() as conn:
         conn.execute(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?)",
-            (cid, title, repo_path, now, now),
+            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?)",
+            (cid, title, repo_path, None, now, now),
         )
     return {"id": cid, "title": title, "repo_path": repo_path,
-            "created_at": now, "updated_at": now}
+            "last_model_id": None, "created_at": now, "updated_at": now}
 
 
 def list_conversations() -> list[dict]:
@@ -116,6 +117,13 @@ def rename_conversation(conversation_id: str, title: str) -> None:
             (title, _now(), conversation_id),
         )
 
+def update_conversation_model(conversation_id: str, model_id: str) -> None:
+    """Track the last model used in this conversation."""
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE conversations SET last_model_id=?, updated_at=? WHERE id=?",
+            (model_id, _now(), conversation_id),
+        )
 
 def delete_conversation(conversation_id: str) -> None:
     """Delete conversation and all its messages (CASCADE handles messages)."""
@@ -203,3 +211,36 @@ def get_history_for_llm(conversation_id: str) -> list[dict]:
         {"role": m["role"], "content": m["content"]}
         for m in get_messages(conversation_id)
     ]
+
+def init_summaries_table(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS session_summaries (
+            id              TEXT PRIMARY KEY,
+            repo_path       TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            summary         TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_summaries_repo
+            ON session_summaries(repo_path, created_at);
+    """)
+
+def save_session_summary(repo_path: str, conversation_id: str, summary: str) -> None:
+    now = _now()
+    sid = str(uuid.uuid4())
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO session_summaries VALUES (?, ?, ?, ?, ?)",
+            (sid, repo_path, conversation_id, summary, now),
+        )
+
+def get_repo_summaries(repo_path: str, limit: int = 3) -> list[str]:
+    """Retrieve the most recent session summaries for a repo."""
+    with _connect() as conn:
+        rows = conn.execute(
+            """SELECT summary FROM session_summaries
+               WHERE repo_path = ?
+               ORDER BY created_at DESC LIMIT ?""",
+            (repo_path, limit),
+        ).fetchall()
+    return [r["summary"] for r in rows]
